@@ -186,7 +186,8 @@ def http(url, body=None, headers=None, method=None):
     request = Request(url, data=body, headers=headers or {}, method=method)
     try:
         with urlopen(request, timeout=4) as response:
-            return response.status, None if response.status == 204 else json.load(response)
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
     except HTTPError as error:
         data = error.read()
         return error.code, json.loads(data) if data and error.headers.get_content_type() == "application/json" else None

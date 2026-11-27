@@ -67,14 +67,21 @@ public sealed class SlackClient(HttpClient http, Settings settings)
     {
         var conversation = await Call(HttpMethod.Post, "conversations.open", new { users = user }, ct);
         var channel = conversation.GetProperty("channel").GetProperty("id").GetString();
-        await Call(HttpMethod.Post, "chat.postMessage", new
+        await ReplyText(channel ?? throw new IntegrationException("Slack did not open a conversation."), null, message, ct);
+    }
+
+    public async Task ReplyText(string channel, string? thread, string message, CancellationToken ct)
+    {
+        var body = new Dictionary<string, object>
         {
-            channel,
-            text = message,
-            mrkdwn = false,
-            unfurl_links = false,
-            unfurl_media = false
-        }, ct);
+            ["channel"] = channel,
+            ["text"] = message,
+            ["mrkdwn"] = false,
+            ["unfurl_links"] = false,
+            ["unfurl_media"] = false
+        };
+        if (thread is not null) body["thread_ts"] = thread;
+        await Call(HttpMethod.Post, "chat.postMessage", body, ct);
     }
 
     private async Task<JsonElement> Call(HttpMethod method, string path, object? body, CancellationToken ct)

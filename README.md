@@ -1,6 +1,6 @@
 # Saadi
 
-Saadi is a .NET assistant for investigating bugs in Angular and .NET projects. Give it a Jira ticket and it gathers project documentation and source code, asks a model for an explanation, and returns a report with links. Saadi also reviews pull request changes for functional bugs. A separate fix request can prepare a draft pull request and report its test results. The project wiki is shared across the mapped projects. Developers can label results as confirmed bugs or false alarms so Saadi can revisit related cases with that context.
+Saadi is a Slack work companion for Angular and .NET projects. Message it or tag it to ask a question, discuss work, or have it look at the code. Give it a Jira ticket and it gathers project documentation and source code, asks a model for an explanation, and returns a report with links. Saadi also reviews pull request changes for functional bugs. A separate fix request can prepare a draft pull request and report its test results. The project wiki is shared across the mapped projects. Developers can label results as confirmed bugs or false alarms so Saadi can revisit related cases with that context.
 
 ## Try it locally
 
@@ -35,7 +35,7 @@ A Slack bot token can read mapped Slack discussions from a local installation. S
 
 ## Connect code that lives on someone's laptop
 
-Use [the Slack and laptop setup guide](docs/laptop-worker.md) when the project files live outside GitHub. Saadi on Railway receives the Slack task and the laptop worker reads only its configured project folder. You can watch task status in Railway or from the CLI.
+Use [the Slack and laptop setup guide](docs/laptop-worker.md) to give someone a conversational workspace companion. Saadi responds to direct messages and channel mentions, follows the thread, and can use the owner's locally signed-in Codex CLI. It reads the chosen project folder only when a question needs that context. You can watch task status in Railway.
 
 ## Connect one real project
 

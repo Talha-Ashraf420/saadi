@@ -4,19 +4,24 @@ namespace Saadi;
 
 public sealed class LocalProjectSettings
 {
+    public string Name { get; init; } = "";
+    public string[] SlackChannelIds { get; init; } = [];
     public string WorkerToken { get; init; } = "";
     public string[] SlackUserIds { get; init; } = [];
     public bool AllowPatches { get; init; }
 }
 
-public sealed record LocalTaskAssignment(string Id, string Lease, string Action, string Prompt, FeedbackLesson[]? PriorFeedback = null);
+public sealed record SlackConversation(string Key, string Channel, string? Thread);
+public sealed record ConversationTurn(string User, string Assistant);
+public sealed record LocalTaskAssignment(string Id, string Lease, string Action, string Prompt, FeedbackLesson[]? PriorFeedback = null,
+    ConversationTurn[]? ConversationHistory = null, bool AllowPatches = false, bool CanGiveFeedback = false);
 public sealed record LocalEvidence(string Path, int Line);
 public sealed record LocalCompletion(string Id, string Lease, string Summary, LocalEvidence[]? Evidence,
-    bool Failed = false, bool PatchPrepared = false);
+    bool Failed = false, bool PatchPrepared = false, string? Mode = null, FeedbackSubmission? Feedback = null);
 public sealed record LocalTask(string Id, string Project, string Action, string Prompt, string User, string Trigger,
     DateTimeOffset Created, string State = "queued", string? Lease = null, DateTimeOffset? LeaseEnd = null,
     int Attempts = 0, string? Summary = null, LocalEvidence[]? Evidence = null, bool PatchPrepared = false,
-    string? Topic = null);
+    string? Topic = null, SlackConversation? Conversation = null, string? FeedbackAnchor = null);
 
 public sealed class LocalTaskStore(Settings settings)
 {
@@ -25,7 +30,8 @@ public sealed class LocalTaskStore(Settings settings)
         ? null : $"{Path.GetFullPath(settings.JobStorePath)}.local.json";
     private Dictionary<string, LocalTask>? tasks;
 
-    public LocalTask? Submit(string project, string action, string prompt, string user, string trigger)
+    public LocalTask? Submit(string project, string action, string prompt, string user, string trigger,
+        SlackConversation? conversation = null)
     {
         lock (gate)
         {
@@ -43,7 +49,7 @@ public sealed class LocalTaskStore(Settings settings)
                 if (oldest is null) return null;
                 updated.Remove(oldest.Id);
             }
-            var item = new LocalTask(Guid.NewGuid().ToString("N"), project, action, prompt, user, trigger, now);
+            var item = new LocalTask(Guid.NewGuid().ToString("N"), project, action, prompt, user, trigger, now, Conversation: conversation);
             updated[item.Id] = item;
             Save(updated);
             return item;
@@ -60,12 +66,21 @@ public sealed class LocalTaskStore(Settings settings)
         }
     }
 
+    public string? ActiveProject(string conversation, string user)
+    {
+        lock (gate)
+        {
+            return Load().Values.Where(item => item.User == user && item.Conversation?.Key == conversation
+                && item.Created.AddDays(7) > DateTimeOffset.UtcNow).MaxBy(item => item.Created)?.Project;
+        }
+    }
+
     internal FeedbackSubject? FindFeedbackSubject(string id)
     {
         lock (gate)
         {
             var item = Load().GetValueOrDefault(id);
-            return item is { Action: "task", State: "completed", Summary: { } summary }
+            return item is { Action: "task" or "chat", State: "completed", Summary: { } summary }
                 ? new(id, item.Project, $"slack:{settings.Slack.TeamId}:{item.User}", Data.Clip(summary, 700),
                     ContextTitle: item.Topic, Local: true)
                 : null;
@@ -79,23 +94,35 @@ public sealed class LocalTaskStore(Settings settings)
             var existing = Load();
             var now = DateTimeOffset.UtcNow;
             var updated = Fresh(existing, now);
-            var item = updated.Values.Where(task => task.Project == project && task.State == "queued").MinBy(task => task.Created);
+            var busy = updated.Values.Where(task => task.State == "running" && task.Conversation is not null)
+                .Select(task => task.Conversation!.Key).ToHashSet(StringComparer.Ordinal);
+            var item = updated.Values.Where(task => task.Project == project && task.State == "queued" &&
+                (task.Conversation is null || !busy.Contains(task.Conversation.Key))).MinBy(task => task.Created);
             if (item is null)
             {
                 if (updated.Values.Any(task => task != existing[task.Id])) Save(updated);
                 return null;
             }
             var lease = Guid.NewGuid().ToString("N");
+            var previous = item.Conversation is null ? [] : updated.Values
+                .Where(task => task.Project == item.Project && task.User == item.User && task.State == "completed" &&
+                    task.Created < item.Created && task.Created.AddDays(7) > now &&
+                    task.Conversation?.Key == item.Conversation.Key && task.Topic is not null && task.Summary is not null)
+                .OrderByDescending(task => task.Created).Take(5).Reverse().ToArray();
+            var anchor = previous.LastOrDefault(task => task.Evidence is { Length: > 0 })?.Id;
             updated[item.Id] = item with
             {
-                State = "running", Lease = lease, LeaseEnd = now.AddMinutes(5), Attempts = item.Attempts + 1
+                State = "running", Lease = lease, LeaseEnd = now.AddMinutes(5), Attempts = item.Attempts + 1,
+                FeedbackAnchor = anchor
             };
             Save(updated);
-            return new(item.Id, lease, item.Action, item.Prompt);
+            var history = previous.Select(task => new ConversationTurn(Data.Clip(task.Topic, 750), Data.Clip(task.Summary, 1000))).ToArray();
+            return new(item.Id, lease, item.Action, item.Prompt, ConversationHistory: history,
+                AllowPatches: settings.LocalProjects[project].AllowPatches, CanGiveFeedback: anchor is not null);
         }
     }
 
-    public (LocalTask Task, bool NewResult)? Complete(string project, LocalCompletion result)
+    public (LocalTask Task, bool NewResult)? Complete(string project, LocalCompletion result, FeedbackStore feedback)
     {
         lock (gate)
         {
@@ -105,14 +132,29 @@ public sealed class LocalTaskStore(Settings settings)
                 return null;
             if (item.State is "completed" or "failed") return (item, false);
             if (item.State != "running" || item.LeaseEnd <= DateTimeOffset.UtcNow ||
-                result.PatchPrepared && (item.Action != "local-fix" || !settings.LocalProjects[project].AllowPatches))
+                result.PatchPrepared && (item.Action is not ("local-fix" or "chat") || !settings.LocalProjects[project].AllowPatches))
                 return null;
+            var summary = result.Summary.Trim();
+            if (result.Feedback is { } note)
+            {
+                if (item.Action != "chat" || !settings.LocalProjects[project].SlackUserIds.Contains(item.User, StringComparer.Ordinal))
+                    return null;
+                var anchor = item.FeedbackAnchor is not null ? FindFeedbackSubject(item.FeedbackAnchor) : null;
+                if (anchor is not null && FeedbackStore.TryNormalize(anchor.Reference, note.Verdict, note.Reason, out _, out var submission))
+                {
+                    feedback.Record(anchor, anchor.Owner, submission);
+                    summary = submission.Verdict == "confirmed"
+                        ? "Thanks. I marked that finding as confirmed and will keep your explanation in mind."
+                        : "Thanks. I marked that finding as a false alarm and will keep your explanation in mind.";
+                }
+                else summary = "I need a recent finding and a short reason before I can save that feedback.";
+            }
             var completed = item with
             {
                 State = result.Failed ? "failed" : "completed",
-                Topic = Data.Clip(item.Prompt, 180),
+                Topic = Data.Clip(item.Prompt, item.Conversation is null ? 180 : 750),
                 Prompt = "",
-                Summary = result.Summary.Trim(),
+                Summary = summary,
                 Evidence = result.Evidence ?? [],
                 PatchPrepared = result.PatchPrepared
             };
@@ -131,6 +173,14 @@ public sealed class LocalTaskStore(Settings settings)
         var feedback = task is { Action: "task", State: "completed" }
             ? $"\n\nRecord feedback with /bug feedback {task.Id} confirmed|false-alarm REASON." : "";
         return $"{title}\n\n{task.Summary}\n{string.Join('\n', evidence)}{patch}{feedback}".TrimEnd();
+    }
+
+    public static string RenderConversation(LocalTask task)
+    {
+        var details = string.Join('\n', (task.Evidence ?? []).Select(item => $"• {item.Path}:{item.Line}"));
+        var patch = task.PatchPrepared
+            ? $"\n\nI saved a patch on your laptop as {task.Id}.patch. You can review and apply it there." : "";
+        return $"{task.Summary}{(details.Length == 0 ? "" : $"\n\nFiles I looked at\n{details}")}{patch}";
     }
 
     private Dictionary<string, LocalTask> Load() => tasks ??= (path is null ? [] : StateFile.Read<LocalTask>(path))
@@ -163,15 +213,28 @@ internal static partial class LocalTaskRules
     public static bool ValidSlackUser(string value) => UserPattern().IsMatch(value);
     public static bool ValidSecret(string value) => value.Length is >= 32 and <= 128 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
     public static bool ValidId(string? id) => id?.Length == 32 && id.All(c => char.IsAsciiHexDigitLower(c));
-    public static bool ValidPrompt(string value) => value.Length is >= 3 and <= 1000 && !value.Any(char.IsControl);
+    public static bool ValidPrompt(string value) => value.Length is >= 1 and <= 4000 &&
+        !value.Any(c => char.IsControl(c) && c != '\n' && c != '\t');
+    public static bool ValidChannel(string value) => ChannelPattern().IsMatch(value);
+    public static bool ValidTimestamp(string value) => TimestampPattern().IsMatch(value);
     public static bool ValidResult(LocalCompletion result) =>
         ValidId(result.Id) && ValidId(result.Lease) && result.Summary?.Trim().Length is >= 1 and <= 1800 &&
         !result.Summary.Any(c => char.IsControl(c) && c != '\n') &&
-        (!result.Failed || !result.PatchPrepared) && (result.Evidence is null || result.Evidence.Length <= 8 &&
+        (!result.Failed || !result.PatchPrepared && result.Feedback is null) &&
+        (result.Mode is null or "reply" or "project" or "patch" or "feedback") &&
+        (result.Feedback is null || result.Mode == "feedback" && !result.PatchPrepared &&
+            FeedbackStore.TryNormalize(result.Id, result.Feedback.Verdict, result.Feedback.Reason, out _, out _)) &&
+        (result.Evidence is null || result.Evidence.Length <= 8 &&
             result.Evidence.All(item => item?.Path is not null && Paths.Context(item.Path) && item.Line is >= 1 and <= 100000));
 
     [GeneratedRegex("^[A-Z][A-Z0-9]{1,14}$")]
     private static partial Regex ProjectPattern();
+
+    [GeneratedRegex("^[CDG][A-Z0-9]{2,}$")]
+    private static partial Regex ChannelPattern();
+
+    [GeneratedRegex(@"^\d{1,18}\.\d{1,8}$")]
+    private static partial Regex TimestampPattern();
 
     [GeneratedRegex("^[UW][A-Z0-9]{2,}$")]
     private static partial Regex UserPattern();

@@ -36,6 +36,7 @@ builder.Services.AddHostedService<JobWorker>();
 var app = builder.Build();
 app.MapPost("/github/webhook", GitHubWebhook.Handle);
 app.MapLocalWorkers();
+app.MapPost("/slack/events", SlackEvents.Handle);
 app.MapGet("/health", () => Results.Ok(new { status = "ok", mode = settings.Demo ? "demo" : "live" }));
 
 app.MapPost("/api/jobs", (Submission request, HttpContext http, JobQueue jobs) =>

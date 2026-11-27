@@ -55,6 +55,8 @@ public sealed class Settings
             throw new InvalidOperationException("Slack requires a workspace ID and bot token.");
         if (Projects.Count == 0 && LocalProjects.Count == 0)
             throw new InvalidOperationException("Configure at least one project.");
+        if (Slack.BotUserId.Length > 0 && !LocalTaskRules.ValidSlackUser(Slack.BotUserId))
+            throw new InvalidOperationException("Enter the Slack bot's member ID.");
         if (!ValidEndpoint(Slack.ApiBase))
             throw new InvalidOperationException("Configure a valid Slack API endpoint.");
         if (LocalProjects.Count > 0)
@@ -64,7 +66,8 @@ public sealed class Settings
             foreach (var (key, project) in LocalProjects)
             {
                 if (!LocalTaskRules.ValidProject(key) || !LocalTaskRules.ValidSecret(project.WorkerToken) ||
-                    project.SlackUserIds.Length == 0 || project.SlackUserIds.Any(id => !LocalTaskRules.ValidSlackUser(id)))
+                    project.SlackUserIds.Length == 0 || project.SlackUserIds.Any(id => !LocalTaskRules.ValidSlackUser(id)) ||
+                    project.SlackChannelIds.Any(id => !LocalTaskRules.ValidChannel(id) || id.StartsWith('D')))
                     throw new InvalidOperationException("Each local project needs a project key, worker token and authorized Slack members.");
             }
             if (LocalProjects.Values.Select(project => project.WorkerToken).Distinct(StringComparer.Ordinal).Count() != LocalProjects.Count)
@@ -128,6 +131,7 @@ public sealed class SlackSettings
 {
     public string ApiBase { get; init; } = "https://slack.com/api";
     public string TeamId { get; init; } = "";
+    public string BotUserId { get; init; } = "";
     public string SigningSecret { get; init; } = "";
     public string BotToken { get; init; } = "";
 }
