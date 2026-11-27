@@ -87,7 +87,7 @@ public sealed class SlackClient(HttpClient http, Settings settings)
     {
         var top = $"{result.Ticket} · {result.Status} · {result.Id}";
         if (result.Investigation is { } report)
-            return $"{top}\n\n{report.Summary}\n\nImpact: {report.Impact}\nNext step: {report.NextStep}\nReproduced: no\n\n{string.Join('\n', report.Evidence)}\n{string.Join('\n', report.Warnings)}";
+            return $"{top}\n\n{report.Summary}\n\nImpact: {report.Impact}\nNext step: {report.NextStep}\nReproduced: no\n\n{string.Join('\n', report.Evidence)}\n{string.Join('\n', report.Warnings)}\n\nRecord feedback with /bug feedback {result.Id} confirmed|false-alarm REASON.";
         if (result.Fix is { } fix)
         {
             var checks = fix.CheckResult?.Checks.Select(check => $"{check.Name}: {check.State} {check.Url}") ?? [];

@@ -1,7 +1,7 @@
 namespace Saadi;
 
 public sealed partial class Agent(Settings settings, JiraClient jira, GitHubClient gitHub, SlackClient slack,
-    AzureLogsClient azure, IAgentModel model)
+    AzureLogsClient azure, IAgentModel model, FeedbackStore feedback)
 {
     public async Task<JobResult> Run(JobRequest request, CancellationToken ct)
     {
@@ -14,7 +14,11 @@ public sealed partial class Agent(Settings settings, JiraClient jira, GitHubClie
             ? await LoadReviewFix(request.Ticket, review, ct)
             : settings.Demo ? DemoContext(request.Ticket) : await LoadContext(request.Ticket, ct);
         if (request.Action == "investigate")
-            return result with { Investigation = await Investigate(context, ct) };
+        {
+            var project = request.Ticket.Split('-')[0];
+            var lessons = feedback.ForTicket(project, context.Ticket);
+            return result with { Investigation = await Investigate(context with { PriorFeedback = lessons }, ct) };
+        }
 
         var fix = await PrepareFix(context, request.Id, ct);
         return result with { Fix = fix, Status = fix.CheckResult?.State == "pending" ? "checking" : "completed" };
@@ -75,7 +79,7 @@ public sealed partial class Agent(Settings settings, JiraClient jira, GitHubClie
         if (string.IsNullOrWhiteSpace(finding.Cause))
             throw new IntegrationException("The AI provider did not return an investigation summary.");
         return new(Data.Clip(finding.Cause, 1600), Data.Clip(finding.Impact, 800),
-            Data.Clip(finding.NextStep, 1000), links, false, warnings.ToArray());
+            Data.Clip(finding.NextStep, 1000), links, false, warnings.ToArray(), context.Ticket.Title);
     }
 
     private async Task<FixResult> PrepareFix(ProjectContext context, string jobId, CancellationToken ct)

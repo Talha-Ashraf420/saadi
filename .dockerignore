@@ -5,4 +5,4 @@
 **/appsettings.*.json
 **/*.pem
 **/*.pfx
-data/
+**/data

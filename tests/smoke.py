@@ -30,6 +30,8 @@ TREE = "2" * 40
 PATCHED_COMMIT = "3" * 40
 FILE = "src/Orders.cs"
 SOURCE = "class Orders {\n  bool Loading => true;\n}\n"
+BUG_REASON = "The regression test confirms the loading flag stays set."
+FALSE_ALARM_REASON = "Existing orders are deliberately hidden until the filter is applied."
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -72,17 +74,17 @@ class Upstream(BaseHTTPRequestHandler):
 
     def answer(self, body):
         path = self.path
-        if path.startswith("/rest/api/3/issue/APP-123?"):
+        if re.match(r"/rest/api/3/issue/(APP-(123|124|999)|OTHER-123)\?", path):
             if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"bot@example.com:fake-jira-token").decode():
                 return 401, {}
             return 200, {"fields": {
-                "summary": "Orders never finish loading",
+                "summary": "Customer changed billing address" if "APP-999" in path else "Orders never finish loading",
                 "description": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "No results"}]}]},
                 "comment": {"comments": [{"body": "Started after the last change"}]},
             }}
         if path.startswith("/repos/") and self.headers.get("Authorization") != "Bearer fake-github-token":
             return 401, {}
-        if path in ("/repos/example/orders", "/repos/example/wiki"):
+        if path in ("/repos/example/orders", "/repos/example/wiki", "/repos/example/other"):
             return 200, {"default_branch": "main", "private": True}
         if path.startswith(f"/repos/example/orders/commits/{PATCHED_COMMIT}/check-runs?"):
             checks = [{"id": 500, "name": "Build and test", "head_sha": PATCHED_COMMIT, "status": "completed",
@@ -92,7 +94,7 @@ class Upstream(BaseHTTPRequestHandler):
                                "conclusion": self.check_state, "app": {"slug": "github-actions"},
                                "html_url": "https://github.com/example/orders/actions/runs/110"})
             return 200, {"check_runs": checks}
-        if self.command == "GET" and re.fullmatch(r"/repos/example/orders/pulls/(7|42|43)", path):
+        if self.command == "GET" and re.fullmatch(r"/repos/example/orders/pulls/(7|42|43|44|45)", path):
             number = int(path.split("/")[-1])
             return 200, {
                 "number": number, "title": "Render the orders list", "changed_files": 1,
@@ -101,9 +103,9 @@ class Upstream(BaseHTTPRequestHandler):
                 "base": {"ref": "main"}, "state": "closed" if number == 43 else "open", "merged": number == 43,
                 "html_url": f"https://github.com/example/orders/pull/{number}",
             }
-        if re.fullmatch(r"/repos/example/orders/pulls/(42|43)/files\?per_page=50", path):
+        if re.fullmatch(r"/repos/example/orders/pulls/(42|43|44|45)/files\?per_page=50", path):
             return 200, [{"filename": FILE, "patch": "@@ -1,3 +1,4 @@\n class Orders {\n+  bool HasRows => false;\n+  bool IsLoading => false;\n-  bool Loading => true;\n }"}]
-        if self.command == "POST" and path == "/repos/example/orders/issues/42/comments":
+        if self.command == "POST" and re.fullmatch(r"/repos/example/orders/issues/(42|44|45)/comments", path):
             self.comments.append(body["body"])
             return 201, {"id": 12}
         if path.endswith(("/commits/main", "/commits/feature")):
@@ -140,8 +142,11 @@ class Upstream(BaseHTTPRequestHandler):
             prompt = body["messages"][0]["content"]
             if "Act as an independent reviewer" in prompt:
                 assert [(item["path"], item["line"]) for item in context["findings"]] == [(FILE, 2), (FILE, 3)]
-                reply = {"confirmed": [0]}
+                previously_dismissed = any(lesson["verdict"] == "false-alarm" and lesson["reason"] == FALSE_ALARM_REASON
+                                           for lesson in context["priorFeedback"])
+                reply = {"confirmed": [] if previously_dismissed else [0]}
             elif "Review the changed Angular" in prompt:
+                assert "priorFeedback" not in context
                 reply = {"findings": [
                     {"path": FILE, "line": 2, "problem": "Existing orders are always hidden.", "impact": "Orders are not rendered.", "test": "Load an account with an order."},
                     {"path": FILE, "line": 3, "problem": "Uncertain claim.", "impact": "Uncertain impact.", "test": "Try it."},
@@ -157,7 +162,10 @@ class Upstream(BaseHTTPRequestHandler):
                     {"path": FILE, "before": "not in the file" if self.bad_patch else "Loading => true", "after": "Loading => false"}
                 ]}
             else:
-                reply = {"cause": "The loading flag stays set.", "impact": "The spinner stays visible.",
+                recalled = any(lesson["verdict"] == "confirmed" and lesson["reason"] == BUG_REASON
+                               for lesson in context["priorFeedback"])
+                reply = {"cause": "Check the previously confirmed loading flag again." if recalled else "The loading flag stays set.",
+                         "impact": "The spinner stays visible.",
                          "nextStep": "Correct the flag and add a test.", "citations": [
                              {"repository": "example/orders", "path": FILE, "line": 2},
                              {"repository": "example/orders", "path": FILE, "line": 900},
@@ -174,8 +182,8 @@ class Upstream(BaseHTTPRequestHandler):
         return 404, {}
 
 
-def http(url, body=None, headers=None):
-    request = Request(url, data=body, headers=headers or {})
+def http(url, body=None, headers=None, method=None):
+    request = Request(url, data=body, headers=headers or {}, method=method)
     try:
         with urlopen(request, timeout=4) as response:
             return response.status, json.load(response)
@@ -212,6 +220,9 @@ def generate_env(upstream, store):
         "Saadi__Projects__APP__SlackUserIds__0": "U12345",
         "Saadi__Projects__APP__SlackUserIds__1": "U56789",
         "Saadi__Projects__APP__SlackFixUserIds__0": "U56789",
+        "Saadi__Projects__APP__SlackFeedbackUserIds__0": "U34567",
+        "Saadi__Projects__OTHER__Name": "Other project",
+        "Saadi__Projects__OTHER__Repositories__0__Name": "example/other",
         "Saadi__Projects__APP__AllowFix": "true",
         "Saadi__Projects__APP__ReviewPullRequests": "true",
         "Saadi__Projects__APP__AllowWikiDrafts": "true",
@@ -228,7 +239,7 @@ def service(env):
     base_env = {k: v for k, v in os.environ.items() if not k.lower().startswith("saadi__")}
     with tempfile.TemporaryFile(mode="w+") as log:
         process = subprocess.Popen([os.environ.get("DOTNET", "dotnet"), str(DLL), "--urls", url],
-                                   cwd=ROOT, env={**base_env, **env}, stdout=log, stderr=log)
+                                   cwd=ROOT, env={**base_env, "Logging__LogLevel__Default": "Warning", **env}, stdout=log, stderr=log)
         try:
             for _ in range(160):
                 if process.poll() is not None:
@@ -295,6 +306,8 @@ def check_live(url):
     assert context["ticket"]["comments"] == ["Started after the last change"]
     assert context["slackNotes"] == ["APP-123 reproduces for new users.", "It happens when the API returns no orders."]
     assert context["wiki"]["content"] == "Expected behavior: show an empty list."
+    assert context["priorFeedback"] == []
+    original_job = job
     assert Upstream.changes == []
 
     assert slack_command(url, "investigate APP-123", valid=False)[0] == 401
@@ -338,7 +351,7 @@ def check_live(url):
     assert ref["ref"] == f"refs/heads/saadi/app-123-{job['id']}"
     assert pull["draft"] is True and pull["base"] == "main"
     assert pull["head"] == f"saadi/app-123-{job['id']}"
-    return job
+    return job, original_job, job_id
 
 
 def webhook(url, action="opened", head=COMMIT, number=42, merged=False, signed=True):
@@ -390,6 +403,55 @@ def check_automation(url):
     assert wiki_tree["path"] == "orders.md" and "# Orders wiki" in wiki_tree["content"]
     assert "https://github.com/example/orders/pull/43" in wiki_tree["content"]
     assert "do not have access" in slack_command(url, "wiki APP")[1]["text"]
+    return finding_ref
+
+
+def feedback(url, reference, verdict=None, reason=None, auth=AUTH):
+    data = None if verdict is None else json.dumps({"verdict": verdict, "reason": reason}).encode()
+    return http(f"{url}/api/feedback/{reference}", data,
+                {**auth, **({"Content-Type": "application/json"} if data else {})}, "PUT" if data else "GET")
+
+
+def check_feedback(url, investigation_id, slack_investigation_id, finding_ref):
+    assert feedback(url, investigation_id, "confirmed", BUG_REASON, auth={})[0] == 401
+    assert feedback(url, investigation_id, "maybe", BUG_REASON)[0] == 400
+    assert feedback(url, investigation_id, "confirmed", "yes")[0] == 400
+    assert feedback(url, "a" * 32, "confirmed", BUG_REASON)[0] == 404
+    assert feedback(url, slack_investigation_id, "confirmed", BUG_REASON)[0] == 404
+    assert feedback(url, investigation_id)[1]["verdict"] == "unrated"
+    status, saved = feedback(url, investigation_id, "confirmed", BUG_REASON)
+    assert status == 200 and saved["verdict"] == "confirmed"
+    assert feedback(url, investigation_id, "confirmed", BUG_REASON)[1]["reviewers"] == 1
+
+    for ticket, should_recall in [("APP-123", True), ("APP-124", True), ("APP-999", False), ("OTHER-123", False)]:
+        status, job = submit(url, "investigate", ticket=ticket)
+        assert status == 202
+        result = wait_for_job(url, job)
+        assert result["status"] == "completed", result
+        assert ("previously confirmed" in result["investigation"]["summary"]) == should_recall, result
+        lessons = Upstream.model_calls[-1]["priorFeedback"]
+        assert [lesson["verdict"] for lesson in lessons] == (["confirmed"] if should_recall else []), lessons
+
+    verdict_command = f"feedback {finding_ref} false-alarm {FALSE_ALARM_REASON}"
+    assert "No matching finding" in slack_command(url, verdict_command)[1]["text"]
+    assert "No matching finding" in slack_command(url, f"feedback {slack_investigation_id} confirmed {BUG_REASON}", user="U34567")[1]["text"]
+    assert "false-alarm (1 reviewer" in slack_command(url, verdict_command, user="U56789")[1]["text"]
+    opposite = f"feedback {finding_ref} confirmed A test shows existing orders are hidden incorrectly."
+    assert "conflicted (2 reviewer" in slack_command(url, opposite, user="U34567")[1]["text"]
+
+    status, conflicted_job = webhook(url, number=45)
+    assert status == 202
+    assert wait_for_job(url, conflicted_job)["review"]["published"]
+    assert Upstream.model_calls[-1]["priorFeedback"] == []
+
+    assert "false-alarm (2 reviewer" in slack_command(url, verdict_command, user="U34567")[1]["text"]
+    status, new_job = webhook(url, number=44)
+    assert status == 202
+    review = wait_for_job(url, new_job)["review"]
+    assert review["published"] is False and review["findings"] == [], review
+    assert [lesson["reason"] for lesson in Upstream.model_calls[-1]["priorFeedback"]] == [FALSE_ALARM_REASON]
+    assert len(Upstream.comments) == 2
+    assert all(FALSE_ALARM_REASON not in comment for comment in Upstream.comments)
 
 
 def main():
@@ -399,12 +461,17 @@ def main():
         try:
             Upstream.origin_port = server.server_port
             with tempfile.TemporaryDirectory() as temp:
-                env = generate_env(f"http://127.0.0.1:{server.server_port}", Path(temp) / "jobs.json")
+                jobs_file = Path(temp) / "jobs.json"
+                env = generate_env(f"http://127.0.0.1:{server.server_port}", jobs_file)
                 with service(env) as live:
-                    draft_job = check_live(live)
-                    check_automation(live)
+                    draft_job, investigation, slack_investigation_id = check_live(live)
+                    finding_ref = check_automation(live)
+                    check_feedback(live, investigation["id"], slack_investigation_id, finding_ref)
                     pending = wait_for_job(live, draft_job, statuses=("checking",))
                     assert pending["fix"]["checkResult"]["state"] == "pending"
+                # The feedback should still work after the original job has aged out.
+                entries = json.loads(jobs_file.read_text())
+                jobs_file.write_text(json.dumps([entry for entry in entries if entry["request"]["id"] != investigation["id"]]))
                 Upstream.check_state = "success"
                 with service(env) as restarted:
                     verified = wait_for_job(restarted, draft_job)
@@ -412,7 +479,11 @@ def main():
                     assert checks["state"] == "passed" and checks["checks"][0]["state"] == "success", verified
                     assert verified["fix"]["draft"]["head"] == PATCHED_COMMIT
                     assert webhook(restarted)[0] == 202
-                    assert len(Upstream.comments) == 1
+                    assert len(Upstream.comments) == 2
+                    assert feedback(restarted, investigation["id"])[1]["verdict"] == "confirmed"
+                    assert feedback(restarted, finding_ref)[1]["reviewers"] == 2
+                    _, new_investigation = submit(restarted, "investigate")
+                    assert "previously confirmed" in wait_for_job(restarted, new_investigation)["investigation"]["summary"]
                     Upstream.check_state = "skipped"
                     _, skipped_job = submit(restarted, "fix")
                     skipped = wait_for_job(restarted, skipped_job)["fix"]["checkResult"]
@@ -428,10 +499,11 @@ def main():
         _, job = submit(demo, "investigate", auth={})
         report = wait_for_job(demo, job, auth={})["investigation"]
         assert "empty-result" in report["summary"]
+        assert feedback(demo, job["id"], "confirmed", BUG_REASON, auth={})[1]["verdict"] == "confirmed"
         _, job = submit(demo, "fix", auth={})
         fix = wait_for_job(demo, job, auth={})["fix"]
         assert fix["pullRequestUrl"] is None and "Demo verified" in fix["verification"]
-    print("Passed live connectors, Slack threads, fix publishing and CI, restart recovery, PR reviews, wiki drafts, and demo smoke checks.")
+    print("Passed live connectors, Slack threads, fix publishing and CI, restart recovery, PR reviews, wiki drafts, persistent feedback and project isolation, and demo smoke checks.")
 
 
 if __name__ == "__main__":

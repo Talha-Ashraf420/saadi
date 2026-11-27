@@ -4,6 +4,8 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.WebUtilities;
 using Saadi;
 
+const string FeedbackHelp = "Use /bug feedback JOB_ID or REVIEW_ID:1 followed by confirmed or false-alarm and a short reason (8–500 characters).";
+
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 500_000);
 var settings = builder.Configuration.GetSection("Saadi").Get<Settings>() ?? new Settings();
@@ -27,6 +29,7 @@ if (settings.Demo) builder.Services.AddSingleton<IAgentModel, DemoModel>();
 else builder.Services.AddSingleton<IAgentModel, ChatCompletionsModel>();
 builder.Services.AddSingleton<Agent>();
 builder.Services.AddSingleton<JobQueue>();
+builder.Services.AddSingleton<FeedbackStore>();
 builder.Services.AddHostedService<JobWorker>();
 
 var app = builder.Build();
@@ -56,7 +59,25 @@ app.MapGet("/api/jobs/{id}", (string id, HttpContext http, JobQueue jobs) =>
     return job is null ? Results.NotFound() : Results.Ok(job);
 });
 
-app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, JobQueue jobs, CancellationToken ct) =>
+app.MapPut("/api/feedback/{reference}", (string reference, FeedbackSubmission request, HttpContext http,
+    JobQueue jobs, FeedbackStore feedback) =>
+{
+    if (!ApiAllowed(http)) return Results.Unauthorized();
+    if (!FeedbackStore.TryNormalize(reference, request.Verdict, request.Reason, out var id, out var submission))
+        return Results.BadRequest(new { error = "Provide a valid reference, a confirmed or false-alarm verdict, and a reason of 8–500 characters." });
+    var subject = FeedbackTarget(id, "api", null, jobs, feedback);
+    return subject is null ? Results.NotFound() : Results.Ok(feedback.Record(subject, "api", submission));
+});
+
+app.MapGet("/api/feedback/{reference}", (string reference, HttpContext http, JobQueue jobs, FeedbackStore feedback) =>
+{
+    if (!ApiAllowed(http)) return Results.Unauthorized();
+    if (!FeedbackStore.TryReference(reference, out var id)) return Results.BadRequest();
+    return FeedbackTarget(id, "api", null, jobs, feedback) is null
+        ? Results.NotFound() : Results.Ok(feedback.Status(id));
+});
+
+app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, JobQueue jobs, FeedbackStore feedback, CancellationToken ct) =>
 {
     if (settings.Demo || !request.HasFormContentType ||
         !request.ContentType!.StartsWith("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
@@ -71,8 +92,19 @@ app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, Jo
         !Regex.IsMatch(user, "^[UW][A-Z0-9]{2,}$") || form.GetValueOrDefault("command").ToString() != "/bug")
         return Results.StatusCode(403);
     var owner = $"slack:{settings.Slack.TeamId}:{user}";
-    var arguments = form.GetValueOrDefault("text").ToString().Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-    if (arguments.Length != 2) return Reply("Use /bug investigate APP-123, /bug fix APP-123, /bug fix-review REVIEW_ID:1, /bug wiki APP, or /bug status JOB_ID.");
+    var arguments = form.GetValueOrDefault("text").ToString()
+        .Split(' ', 4, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    if (arguments.Length > 0 && arguments[0].Equals("feedback", StringComparison.OrdinalIgnoreCase))
+    {
+        if (arguments.Length != 4 ||
+            !FeedbackStore.TryNormalize(arguments[1], arguments[2], arguments[3], out var id, out var submission))
+            return Reply(FeedbackHelp);
+        var subject = FeedbackTarget(id, owner, user, jobs, feedback);
+        if (subject is null) return Reply("No matching finding was found for this reviewer.");
+        var status = feedback.Record(subject, owner, submission);
+        return Reply($"Feedback saved for {id}. Current verdict: {status.Verdict} ({status.Reviewers} reviewer(s)).");
+    }
+    if (arguments.Length != 2) return Reply("Use /bug investigate APP-123, /bug fix APP-123, /bug fix-review REVIEW_ID:1, /bug wiki APP, /bug status JOB_ID, or /bug feedback JOB_ID VERDICT REASON.");
     if (arguments[0].Equals("status", StringComparison.OrdinalIgnoreCase))
     {
         var prior = jobs.Get(arguments[1], owner);
@@ -100,6 +132,14 @@ bool ApiAllowed(HttpContext http)
         return http.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip);
     return settings.ApiKey.Length > 0 &&
         Secure.Equals($"Bearer {settings.ApiKey}", http.Request.Headers.Authorization.ToString());
+}
+
+FeedbackSubject? FeedbackTarget(string reference, string owner, string? slackUser, JobQueue jobs, FeedbackStore feedback)
+{
+    var subject = feedback.Subject(reference) ?? jobs.FindFeedbackSubject(reference);
+    return subject is not null && (subject.Owner == owner || subject.Owner == "github") &&
+        settings.CanGiveFeedback(subject.Project, slackUser) &&
+        (subject.Repository is null || settings.ProjectForRepo(subject.Repository)?.Key == subject.Project) ? subject : null;
 }
 
 static bool TryNormalize(string? rawAction, string? rawTicket, out string action, out string ticket)

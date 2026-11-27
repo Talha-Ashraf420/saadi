@@ -1,6 +1,6 @@
 # Saadi
 
-Saadi is a .NET assistant for investigating bugs in Angular and .NET projects. Give it a Jira ticket and it gathers project documentation and source code, asks a model for an explanation, and returns a report with links. Saadi also reviews pull request changes for functional bugs. A separate fix request can prepare a draft pull request and report its test results. The project wiki is shared across the mapped projects.
+Saadi is a .NET assistant for investigating bugs in Angular and .NET projects. Give it a Jira ticket and it gathers project documentation and source code, asks a model for an explanation, and returns a report with links. Saadi also reviews pull request changes for functional bugs. A separate fix request can prepare a draft pull request and report its test results. The project wiki is shared across the mapped projects. Developers can label results as confirmed bugs or false alarms so Saadi can revisit related cases with that context.
 
 ## Try it locally
 
@@ -18,7 +18,20 @@ curl -i -X POST http://127.0.0.1:8080/api/jobs \
   -d '{"ticket":"APP-123","action":"investigate"}'
 ```
 
-Open the URL from the response’s `Location` header on the same server to see the result. Try `"action":"fix"` to see the demo proposal. Demo mode is local only and uses sample links.
+Open the URL from the response’s `Location` header on the same server to see the result. Try `"action":"fix"` to see the demo proposal. Demo mode uses sample links, keeps its data in memory, and returns canned model responses.
+
+### Use real projects from your computer
+
+Follow the project setup below, fill in the API key, and keep the service bound to your computer:
+
+```sh
+ASPNETCORE_ENVIRONMENT=Local Saadi__JobStorePath="$PWD/data/jobs.json" \
+  dotnet run --project src/Saadi --urls http://127.0.0.1:8080
+```
+
+Use the same commands as the demo and include `Authorization: Bearer YOUR_API_KEY` on API requests. This runs investigations, requested fixes, wiki drafts, and feedback with no Azure hosting. The service uses your network connection to read real Jira and GitHub data and call the model. You can point Saadi at a model running on your computer if it serves an OpenAI-compatible chat endpoint. Your application code and wiki are read from the mapped GitHub repositories, so changes only in a local checkout are outside this workflow.
+
+A Slack bot token can read mapped Slack discussions from a local installation. Slack slash commands and automatic GitHub reviews need inbound webhooks. For a local pilot, forward those signed webhooks to the service through a trusted HTTPS tunnel. Job processing and notifications run while your computer and Saadi are running. Azure Monitor context uses an Azure managed identity and can be left unset for local use.
 
 ## Connect one real project
 
@@ -29,7 +42,7 @@ Open the URL from the response’s `Location` header on the same server to see t
 5. Under `Projects`, map the Jira project key to its GitHub repositories, important source or test paths, and wiki page. Put the wiki page in a private docs repository using [this template](docs/project-wiki-template.md). Keep environment-specific settings and credentials in the service configuration.
 6. Enable Slack or the HTTP API. For the API set a separate API key at least 24 characters long, and send `Authorization: Bearer <key>` on both job routes. The API key represents one trusted operator and can access all mapped projects.
 7. Once investigations work, enable `AllowFix` for the project and grant write access to its code repositories. Set each repository's `RequiredChecks` to the exact names of the checks that build and test that project. Schedule those checks for draft PRs and Saadi branches. Grant **Checks read** to the GitHub App. `CheckApp` defaults to `github-actions`.
-8. Set `JobStorePath` to a writable path reserved for Saadi. The service saves recent requests, their results, and checks still pending in that file. Back it up with the service's other data.
+8. Set `JobStorePath` to a writable path reserved for Saadi. The service saves recent requests, results, and pending checks there and saves feedback in a separate file at the same path plus `.feedback.json`. Back up both files. Neither file belongs in Git.
 
 ### Slack
 
@@ -53,6 +66,21 @@ To maintain the wiki, map a distinct Markdown file for each project in a separat
 
 The trusted HTTP operator can use `GET /api/jobs` to see recent API and GitHub webhook jobs. For a review fix, submit `{"action":"fix-review","ticket":"REVIEW_ID:1"}` to `POST /api/jobs`.
 
+### Learn from feedback
+
+Use the job ID for a Jira investigation or the numbered reference shown in a Saadi PR review.
+
+```text
+/bug feedback JOB_ID confirmed The regression test reproduces the stuck loading state.
+/bug feedback REVIEW_ID:1 false-alarm The page intentionally waits for the user to apply a filter.
+```
+
+A reason must be 8–500 characters. Describe the expected behavior or the test evidence. A project can grant feedback access through `SlackFeedbackUserIds`. Members in `SlackFixUserIds` can also give feedback. Slack investigations are rated by the requester when that requester has feedback access. Published PR findings can be rated by the project's authorized reviewers.
+
+From the local API, use `PUT /api/feedback/REFERENCE` with `{"verdict":"confirmed","reason":"The regression test reproduces the stuck loading state."}`. Use `GET /api/feedback/REFERENCE` to see the verdict and reviewer count. Authenticate with the API key in live mode.
+
+Saadi keeps one current verdict per reviewer per finding, so a reviewer can change their mind. It skips disputed findings when choosing lessons. Future Jira investigations receive relevant feedback from the same project. The final check on a new PR review uses related feedback from the same repository to challenge its candidates. Feedback reasons stay out of published PR comments. Saadi still evaluates current evidence and uses the same model; feedback does not retrain it.
+
 ### Azure
 
 The repository includes a Dockerfile for one Azure Container Apps replica. Build the container, set ingress to port 8080, and use `/health` as the health check. Keep one replica and mount a persistent volume writable by the container's app user. For example, mount it at `/state` and set `Saadi__JobStorePath=/state/jobs.json`. Use a deployment that starts a single writer. Queued jobs and pending checks resume after a restart. If a job was publishing to GitHub during the restart, check its branch or review before retrying.
@@ -74,4 +102,4 @@ dotnet build src/Saadi --configuration Release
 python3 tests/smoke.py
 ```
 
-The smoke test runs the service against local substitutes for Jira, GitHub, Slack, and the model. It covers ticket investigation, Slack threads, review comments, fix drafts and check outcomes, job recovery across restart, and wiki drafts.
+The smoke test runs the service against local substitutes for Jira, GitHub, Slack, and the model. It covers ticket investigation, Slack threads, review comments, fix drafts and check outcomes, job recovery across restart, wiki drafts, and feedback retrieval and isolation.

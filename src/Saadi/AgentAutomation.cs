@@ -30,7 +30,9 @@ public sealed partial class Agent
                 !string.IsNullOrWhiteSpace(item.Impact) && !string.IsNullOrWhiteSpace(item.Test) &&
                 pull.Files.Any(file => file.Path == item.Path && file.AddedLines.Contains(item.Line)))
             .DistinctBy(item => (item.Path, item.Line)).Take(5).ToArray();
-        var confirmation = candidates.Length == 0 ? new ReviewConfirmation([]) : await model.ConfirmReview(pull, candidates, ct);
+        // Only the confirmation model sees feedback. Its output can select existing findings, not disclose notes.
+        var confirmation = candidates.Length == 0 ? new ReviewConfirmation([])
+            : await model.ConfirmReview(pull, candidates, feedback.ForReview(request.Ticket, target.Repository, candidates), ct);
         var findings = (confirmation.Confirmed ?? []).Distinct().Where(index => index >= 0 && index < candidates.Length)
             .Select(index => candidates[index])
             .Select(item => new ReviewFinding(item.Path, item.Line,

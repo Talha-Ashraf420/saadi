@@ -58,7 +58,7 @@ public sealed partial class GitHubClient
             return false;
 
         var findings = result.Findings.Select((item, index) =>
-            $"**{index + 1}. [{item.Path}:{item.Line}]({item.Url})**\n{Quote(item.Problem)}\n\nImpact\n{Quote(item.Impact)}\n\nSuggested test\n{Quote(item.Test)}\n\nRequest a fix in Slack with `/bug fix-review {reviewId}:{index + 1}`.");
+            $"**{index + 1}. [{item.Path}:{item.Line}]({item.Url})**\n{Quote(item.Problem)}\n\nImpact\n{Quote(item.Impact)}\n\nSuggested test\n{Quote(item.Test)}\n\nRequest a fix in Slack with `/bug fix-review {reviewId}:{index + 1}`. Record the outcome with `/bug feedback {reviewId}:{index + 1} confirmed|false-alarm REASON`.");
         var body = $"### Saadi bug review\n\nCommit `{target.Head}`\n\n{result.Message}\n\n{string.Join("\n\n", findings)}";
         await Call(HttpMethod.Post, $"repos/{target.Repository}/issues/{target.Number}/comments", auth, new { body }, ct);
         return true;

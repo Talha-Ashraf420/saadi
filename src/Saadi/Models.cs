@@ -38,6 +38,10 @@ public sealed class Settings
         };
     }
 
+    public bool CanGiveFeedback(string project, string? slackUser) =>
+        Demo || Project(project) is { } mapped && (slackUser is null ||
+            mapped.SlackFeedbackUserIds.Contains(slackUser) || mapped.SlackFixUserIds.Contains(slackUser));
+
     public void Validate()
     {
         if (CheckPollSeconds is < 1 or > 120 || CheckTimeoutMinutes is < 1 or > 120 || string.IsNullOrWhiteSpace(JobStorePath))
@@ -85,7 +89,7 @@ public sealed class Settings
                 throw new InvalidOperationException("Enable wiki drafts before enabling wiki updates on merge.");
             if (project.AzureLogs is { } logs && (logs.WorkspaceId == Guid.Empty || !Regex.IsMatch(logs.AppRole, @"^[A-Za-z0-9_. -]{1,100}$")))
                 throw new InvalidOperationException("Invalid Azure workspace ID or application role.");
-            if (project.SlackUserIds.Concat(project.SlackFixUserIds).Any(id => !Regex.IsMatch(id, "^[UW][A-Z0-9]{2,}$")))
+            if (project.SlackUserIds.Concat(project.SlackFixUserIds).Concat(project.SlackFeedbackUserIds).Any(id => !Regex.IsMatch(id, "^[UW][A-Z0-9]{2,}$")))
                 throw new InvalidOperationException("Enter Slack user IDs to grant access.");
         }
     }
@@ -133,6 +137,7 @@ public sealed class ProjectSettings
     public string[] SlackChannels { get; init; } = [];
     public string[] SlackUserIds { get; init; } = [];
     public string[] SlackFixUserIds { get; init; } = [];
+    public string[] SlackFeedbackUserIds { get; init; } = [];
     public bool AllowFix { get; init; }
     public bool ReviewPullRequests { get; init; }
     public bool AllowWikiDrafts { get; init; }
@@ -163,12 +168,12 @@ public sealed record Source(string Repository, string Commit, string Path, strin
     public string Url => $"https://github.com/{Repository}/blob/{Commit}/{Paths.Encode(Path)}";
 }
 public sealed record RepoSnapshot(string Name, string Branch, string Commit, string Tree, Source[] Files, bool UseDefaultBranch = true);
-public sealed record ProjectContext(Ticket Ticket, string ProjectName, RepoSnapshot[] Repositories, Source? Wiki, string[] SlackNotes, string[] AzureNotes, string[] Warnings);
+public sealed record ProjectContext(Ticket Ticket, string ProjectName, RepoSnapshot[] Repositories, Source? Wiki, string[] SlackNotes, string[] AzureNotes, string[] Warnings, FeedbackLesson[]? PriorFeedback = null);
 public sealed record Citation(string Repository, string Path, int Line);
 public sealed record Finding(string Cause, string Impact, string NextStep, Citation[] Citations);
 public sealed record Edit(string Path, string Before, string After);
 public sealed record FixProposal(string Repository, string Summary, bool Ready, Edit[] Edits);
-public sealed record InvestigationResult(string Summary, string Impact, string NextStep, string[] Evidence, bool Reproduced, string[] Warnings);
+public sealed record InvestigationResult(string Summary, string Impact, string NextStep, string[] Evidence, bool Reproduced, string[] Warnings, string? TicketTitle = null);
 public sealed record Verification(string State, string Message, CheckEvidence[] Checks);
 public sealed record CheckEvidence(string Name, string State, string? Url);
 public sealed record PublishedDraft(string Repository, int Number, string Head, string Url);

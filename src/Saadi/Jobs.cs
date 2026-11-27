@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Threading.Channels;
 
 namespace Saadi;
@@ -26,12 +25,7 @@ public sealed class JobQueue : IDisposable
             path = Path.GetFullPath(settings.JobStorePath);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             writerLock = new FileStream($"{path}.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            if (File.Exists(path))
-            {
-                using var input = File.OpenRead(path);
-                loaded = JsonSerializer.Deserialize<Entry[]>(input, Data.Json)
-                    ?? throw new InvalidOperationException("The jobs file could not be loaded.");
-            }
+            loaded = StateFile.Read<Entry>(path);
         }
         jobs = loaded.Select(Recover).ToDictionary(entry => entry.Request.Id, StringComparer.Ordinal);
         if (loaded.Any(entry => entry.Result.Status == "running")) Save(jobs);
@@ -99,6 +93,27 @@ public sealed class JobQueue : IDisposable
         }
     }
 
+    internal FeedbackSubject? FindFeedbackSubject(string reference)
+    {
+        var parts = reference.Split(':', 2);
+        lock (gate)
+        {
+            if (!jobs.TryGetValue(parts[0], out var entry) || entry.Result.Status != "completed") return null;
+            if (parts.Length == 2 && entry.Request.Pull is { } pull &&
+                entry.Result.Review is { Published: true } review && int.TryParse(parts[1], out var index) &&
+                index >= 1 && index <= review.Findings.Length)
+            {
+                var finding = review.Findings[index - 1];
+                return new(reference, entry.Request.Ticket, entry.Request.Owner, finding.Problem,
+                    Repository: pull.Repository, Path: finding.Path);
+            }
+            if (parts.Length == 1 && entry.Result.Investigation is { } report)
+                return new(reference, entry.Request.Ticket.Split('-')[0], entry.Request.Owner,
+                    Data.Clip(report.Summary, 700), Ticket: entry.Request.Ticket, ContextTitle: report.TicketTitle);
+            return null;
+        }
+    }
+
     internal Entry? Take()
     {
         lock (gate)
@@ -136,23 +151,7 @@ public sealed class JobQueue : IDisposable
 
     private void Save(Dictionary<string, Entry> state)
     {
-        if (path is not null)
-        {
-            var temp = $"{path}.tmp";
-            try
-            {
-                using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    JsonSerializer.Serialize(output, state.Values, Data.Json);
-                    output.Flush(flushToDisk: true);
-                }
-                File.Move(temp, path, overwrite: true);
-            }
-            finally
-            {
-                if (File.Exists(temp)) File.Delete(temp);
-            }
-        }
+        if (path is not null) StateFile.Write(path, state.Values);
         jobs = state;
     }
 

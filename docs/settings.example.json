@@ -61,6 +61,7 @@
         "SlackFixUserIds": [
           "U00000001"
         ],
+        "SlackFeedbackUserIds": [],
         "AllowFix": false,
         "ReviewPullRequests": false,
         "AllowWikiDrafts": false,

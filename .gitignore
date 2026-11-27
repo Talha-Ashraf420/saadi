@@ -10,4 +10,4 @@
 *.pfx
 *.user
 **/appsettings.*.json
-/data/
+data/
