@@ -5,9 +5,11 @@ using System.Text.Json;
 namespace Saadi;
 
 public class IntegrationException(string message) : Exception(message);
-internal sealed class UpstreamException(string service, int status) : IntegrationException($"{service} returned HTTP {status}.")
+internal sealed class UpstreamException(string service, int status, DateTimeOffset? retryAt = null)
+    : IntegrationException($"{service} returned HTTP {status}.")
 {
     public int Status { get; } = status;
+    public DateTimeOffset? RetryAt { get; } = retryAt;
 }
 
 internal static class HttpJson
@@ -25,7 +27,11 @@ internal static class HttpJson
         if (body is not null) request.Content = JsonContent.Create(body, options: Data.Json);
         using var response = await client.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
-            throw new UpstreamException(service, (int)response.StatusCode);
+        {
+            var retry = response.Headers.RetryAfter;
+            throw new UpstreamException(service, (int)response.StatusCode,
+                retry?.Delta is { } delay ? DateTimeOffset.UtcNow.Add(delay) : retry?.Date);
+        }
         if (response.Content.Headers.ContentLength > 12_000_000)
             throw new IntegrationException($"{service} returned an oversized response.");
         return await response.Content.ReadFromJsonAsync<JsonElement>(Data.Json, ct);

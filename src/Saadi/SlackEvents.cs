@@ -67,27 +67,15 @@ internal static class SlackEvents
             var project = named.Length == 1 ? named[0].Key
                 : named.Length == 0 && active is not null && allowed.Any(pair => pair.Key == active) ? active
                 : allowed.Length == 1 ? allowed[0].Key : null;
-            if (project is null)
-            {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                deadline.CancelAfter(TimeSpan.FromSeconds(2));
-                try
-                {
-                    var names = allowed.Select(pair => string.IsNullOrWhiteSpace(pair.Value.Name) ? pair.Key : pair.Value.Name);
-                    await slack.ReplyText(channel, thread,
-                        $"Which project should I look at? Include its name in your question. I can help with {string.Join(", ", names)}.",
-                        deadline.Token);
-                }
-                catch (Exception ex) when (ex is IntegrationException or HttpRequestException or OperationCanceledException)
-                {
-                    log.LogWarning("Could not send a Slack project clarification.");
-                }
-                return Results.Ok();
-            }
-
-            var task = local.Submit(project, "chat", text, user, $"message:{channel}:{ts}", new(key, channel, thread));
+            var conversation = new SlackConversation(key, channel, thread);
+            var trigger = $"message:{channel}:{ts}";
+            var task = project is null
+                ? local.Submit(allowed[0].Key, "clarify", "", user, trigger, conversation,
+                    $"Which project should I look at? Include its name in your question. I can help with {string.Join(", ",
+                        allowed.Select(pair => string.IsNullOrWhiteSpace(pair.Value.Name) ? pair.Key : pair.Value.Name))}.")
+                : local.Submit(project, "chat", text, user, trigger, conversation);
             if (task is null) return Results.StatusCode(503);
-            log.LogInformation("Slack conversation task {JobId} for {Project} accepted ({State}).", task.Id, project, task.State);
+            log.LogInformation("Slack conversation task {JobId} for {Project} accepted ({State}).", task.Id, task.Project, task.State);
             return Results.Ok();
         }
     }

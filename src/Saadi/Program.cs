@@ -32,6 +32,7 @@ builder.Services.AddSingleton<JobQueue>();
 builder.Services.AddSingleton<FeedbackStore>();
 builder.Services.AddSingleton<LocalTaskStore>();
 builder.Services.AddHostedService<JobWorker>();
+builder.Services.AddHostedService<LocalSlackDelivery>();
 
 var app = builder.Build();
 app.MapPost("/github/webhook", GitHubWebhook.Handle);

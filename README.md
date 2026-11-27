@@ -35,7 +35,7 @@ A Slack bot token can read mapped Slack discussions from a local installation. S
 
 ## Connect code that lives on someone's laptop
 
-Use [the Slack and laptop setup guide](docs/laptop-worker.md) to give someone a conversational workspace companion. Saadi responds to direct messages and channel mentions, follows the thread, and can use the owner's locally signed-in Codex CLI. It reads the chosen project folder only when a question needs that context. You can watch task status in Railway.
+Saadi responds to direct messages and channel mentions, follows the thread, and can run on Hermes Agent with the laptop owner's chosen model. The worker reads the selected folder when a question needs project context. Slack shows progress and Railway shows whether the reply was delivered or needs a retry. [Slack and laptop setup guide](docs/laptop-worker.md)
 
 ## Connect one real project
 

@@ -30,6 +30,7 @@ Use relevant feedback as precedent and check the current source before drawing c
 Base project-specific claims on the supplied files and state uncertainty. Do not claim to run tests or execute commands.
 Do not include secrets or copy source excerpts into the summary. Use short plain text.
 Cite existing relative paths and one-based lines. Reply with a JSON object only."""
+HERMES_RUNNER = Path(__file__).resolve().with_name("saadi_hermes.py")
 
 
 class WorkerError(Exception):
@@ -202,7 +203,24 @@ def save_patch(job_id, output_dir, proposed, source):
 def model_json(config, instructions, context):
     prompt = SYSTEM + "\n" + instructions
     supplied = json.dumps(context, ensure_ascii=False)
-    if config.get("modelProvider", "chat-completions") == "codex":
+    provider = config.get("modelProvider", "chat-completions")
+    if provider == "hermes":
+        context_env = {key: value for key, value in os.environ.items()
+                       if not key.upper().startswith(("SAADI_", "HERMES_"))
+                       and key.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+        context_env["HERMES_HOME"] = config["hermesHome"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="saadi-hermes-") as directory:
+                result = subprocess.run([config["hermesPython"], "-I", str(HERMES_RUNNER)],
+                                        input=json.dumps({"system": prompt, "input": supplied, "model": config.get("model")}),
+                                        text=True, encoding="utf-8", cwd=directory, env=context_env,
+                                        capture_output=True, timeout=105, check=False)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            raise WorkerError("Hermes could not start or finish on the laptop.") from None
+        if result.returncode != 0:
+            raise WorkerError("Hermes could not answer. Check the Saadi profile and its model sign-in on the laptop.")
+        content = result.stdout
+    elif provider == "codex":
         command = [config["codexExecutable"], "--ask-for-approval", "never", "exec", "--sandbox", "read-only",
                    "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--color", "never",
                    "-c", 'web_search="disabled"', "-c", "mcp_servers={}",
@@ -320,7 +338,20 @@ def validate(config):
         raise WorkerError("Set the uppercase project key in the worker settings.")
     config["serverUrl"] = endpoint(config.get("serverUrl"))
     provider = config.get("modelProvider", "chat-completions")
-    if provider == "codex":
+    if provider == "hermes":
+        if config.get("model") is not None and not isinstance(config["model"], str):
+            raise WorkerError("Set a Hermes model name or leave it blank for the profile default.")
+        python = config.get("hermesPython")
+        if not isinstance(python, str) or not (executable := shutil.which(os.path.expanduser(python))):
+            raise WorkerError("Set hermesPython to the Python executable from your Hermes Agent installation.")
+        profile = config.get("hermesHome", "~/.hermes/profiles/saadi")
+        if not isinstance(profile, str) or not (home := Path(profile).expanduser().resolve()).is_dir():
+            raise WorkerError("Set hermesHome to an existing Hermes profile for Saadi.")
+        if not HERMES_RUNNER.is_file():
+            raise WorkerError("Put saadi_hermes.py alongside saadi_worker.py.")
+        config["hermesPython"] = str(Path(executable).absolute())
+        config["hermesHome"] = str(home)
+    elif provider == "codex":
         executable = shutil.which(config.get("codexExecutable") or "codex")
         if executable is None:
             raise WorkerError("Install the Codex CLI and sign in on this laptop.")
@@ -332,7 +363,7 @@ def validate(config):
         if not isinstance(config.get("model"), str) or not config["model"].strip():
             raise WorkerError("Set the model name.")
     else:
-        raise WorkerError("Set modelProvider to codex or chat-completions.")
+        raise WorkerError("Set modelProvider to hermes, codex, or chat-completions.")
     if urlsplit(config["serverUrl"]).query:
         raise WorkerError("The Saadi server URL must not include query parameters.")
     root = Path(config.get("projectRoot", "")).expanduser().resolve()

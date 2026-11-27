@@ -15,38 +15,16 @@ internal static class LocalWorkerApi
                 ? assignment with { PriorFeedback = feedback.ForLocal(project, assignment.Prompt) } : assignment);
         });
 
-        app.MapPost("/worker/{project}/complete", async (string project, LocalCompletion result, HttpRequest request,
-            Settings settings, LocalTaskStore tasks, SlackClient slack, FeedbackStore feedback, ILogger<LocalTaskStore> log, CancellationToken ct) =>
+        app.MapPost("/worker/{project}/complete", (string project, LocalCompletion result, HttpRequest request,
+            Settings settings, LocalTaskStore tasks, FeedbackStore feedback, ILogger<LocalTaskStore> log) =>
         {
             if (!Authorize(project, request, settings)) return Results.Unauthorized();
             if (!LocalTaskRules.ValidResult(result)) return Results.BadRequest();
             var completed = tasks.Complete(project, result, feedback);
             if (completed is not { } update) return Results.Conflict();
             if (update.NewResult)
-            {
-                log.LogInformation("Local task {JobId} for {Project} finished with {State} ({Mode}).",
+                log.LogInformation("Local task {JobId} for {Project} finished with {State} ({Mode}). Slack result queued.",
                     update.Task.Id, project, update.Task.State, result.Mode ?? update.Task.Action);
-                if (settings.LocalProjects[project].SlackUserIds.Contains(update.Task.User, StringComparer.Ordinal))
-                {
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    deadline.CancelAfter(TimeSpan.FromSeconds(12));
-                    try
-                    {
-                        if (update.Task.Conversation is { } conversation)
-                        {
-                            if (conversation.Channel.StartsWith('D') ||
-                                settings.LocalProjects[project].SlackChannelIds.Contains(conversation.Channel, StringComparer.Ordinal))
-                                await slack.ReplyText(conversation.Channel, conversation.Thread,
-                                    LocalTaskStore.RenderConversation(update.Task), deadline.Token);
-                        }
-                        else await slack.DeliverText(update.Task.User, LocalTaskStore.Render(update.Task), deadline.Token);
-                    }
-                    catch (Exception ex) when (ex is IntegrationException or HttpRequestException or OperationCanceledException)
-                    {
-                        log.LogWarning("Slack result delivery failed for local task {JobId}. Check task status using its ID.", update.Task.Id);
-                    }
-                }
-            }
             return Results.Ok(new { update.Task.Id, update.Task.State });
         });
     }

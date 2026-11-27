@@ -12,7 +12,7 @@ Try a few ordinary messages:
 
 > That turned out to be a false alarm because the page intentionally waits for filters.
 
-Saadi on Railway receives the message. A worker running on the project owner's laptop picks it up over HTTPS. The worker asks its model whether it can reply directly or needs to read the selected folder. It can also prepare a local patch when asked and enabled. The patch stays on the laptop for the owner to review and apply. She can use an ordinary project folder.
+Saadi on Railway receives the message. A worker running on the project owner's laptop picks it up over HTTPS. By default in the example setup, the worker runs Hermes Agent to decide whether to reply directly or look at the selected folder. It can also prepare a local patch when asked and enabled. The patch stays on the laptop for the owner to review and apply. She can use an ordinary project folder.
 
 ## One-time setup
 
@@ -40,15 +40,19 @@ The hosted Saadi service has one replica and a volume mounted at `/app/data`. It
 
 ### Laptop worker and model
 
-1. Download [the worker script](../tools/saadi_worker.py) and [the example settings](worker.settings.example.json) to a tools folder. Rename the settings copy to `saadi-worker.local.json` and set `projectRoot` to the specific project folder.
-2. For Codex, install and sign in to the [Codex CLI](https://learn.chatgpt.com/docs/auth#codex-cli) once and leave `modelProvider` set to `codex`. With the model name blank, the CLI chooses its default model. The worker invokes Codex in a separate empty folder and supplies selected excerpts as needed. The CLI keeps its authentication on the laptop. Codex normally calls OpenAI over the internet.
-3. For another model, set `modelProvider` to `chat-completions` and set `model` and `modelEndpoint`. For example, an on-device model exposed at `http://127.0.0.1:11434/v1/chat/completions` can process source on the laptop. If using an approved hosted model, put its bearer API key in `SAADI_MODEL_API_KEY`.
+1. Save the [worker script](../tools/saadi_worker.py), [Hermes runner](../tools/saadi_hermes.py), and [example settings](worker.settings.example.json) together. Rename the settings copy to `saadi-worker.local.json` and set `projectRoot` to the specific project folder.
+2. For Hermes, install Hermes Agent and create a dedicated profile once with `hermes profile create saadi --no-credentials`. Run `hermes -p saadi model` and choose a provider. Hermes offers **ChatGPT or Codex Subscription** through its own sign-in. Use the profile folder as `hermesHome` and the Python executable from your Hermes environment as `hermesPython`. On a standard macOS or Linux checkout, `~/.hermes/hermes-agent/scripts/run-in-hermes-env python -c 'import sys; print(sys.executable)'` shows the executable. With `model` blank, Saadi uses the profile's selected model. This integration was tested with Hermes Agent v0.23.4. [Hermes installation](https://hermes-agent.nousresearch.com/docs/getting-started/installation) · [Model providers](https://hermes-agent.nousresearch.com/docs/integrations/providers)
+3. To use the Codex CLI directly, set `modelProvider` to `codex` and sign in to the CLI. To use a model endpoint directly, set `modelProvider` to `chat-completions` and set `model` and `modelEndpoint`. An on-device endpoint such as `http://127.0.0.1:11434/v1/chat/completions` can process source on the laptop. For an approved hosted endpoint, set `SAADI_MODEL_API_KEY` in the worker's environment.
 4. Set `SAADI_WORKER_TOKEN` in the worker terminal to the pairing token from Railway. Start the worker with Python 3.9 or later. On macOS or Linux, run `python3 saadi_worker.py --config saadi-worker.local.json`. On Windows, use `py -3 saadi_worker.py --config saadi-worker.local.json`. Leave the worker running while she wants replies. The one-time setup happens on the laptop. Day-to-day requests are ordinary Slack messages.
 
-Saadi remembers the most recent five completed turns from the same user and conversation, within the last seven days. If more than one project is available and the target is unclear, Saadi asks which project to use. If the laptop is offline, a task waits for up to 24 hours. General answers usually need no source files. Requests and summaries travel through Slack and Railway, while source excerpts go to the model chosen on the laptop when needed.
+Saadi remembers the most recent five completed turns from the same user and conversation, within the last seven days. If more than one project is available and the target is unclear, Saadi asks which project to use. If the laptop is offline, the task waits for up to 24 hours. Slack shows **Waiting for your laptop to pick this up** and **I’m working on your request** while the task is active. Saadi replaces the status with the answer. Fast replies may appear directly.
+
+The worker passes selected excerpts to the configured model only when needed. Hermes runs on the laptop with its native tools and memory off for Saadi turns. Saadi's project scope, conversation history, and feedback still come from the worker and Railway. A cloud model receives the excerpts Saadi supplies. The Slack and Railway services carry the request and answer.
 
 ## Watch it and ship improvements
 
-Open [Saadi on Railway](https://railway.com/project/fae5b388-6606-41d0-91d6-8dac42faca62) and open the deployment logs. You can see when each message was accepted, when the laptop picked it up, and whether it finished as a general reply, project answer, patch, or feedback. The operational logs record job status and type. Slack shows the conversation.
+Open the [Saadi Railway deployment](https://railway.com/project/fae5b388-6606-41d0-91d6-8dac42faca62) and search the logs for the job ID or `Slack delivery`. A job can finish before its reply goes through. `Slack result queued` records that the answer was saved. `Slack delivery sent` with `Stage=result` records Slack's acknowledgment. Retry entries show the reason and next attempt. A permanent error or an exhausted retry budget shows as `Slack delivery failed`. Delivery logs include the job ID and outcome and leave message content out.
+
+The delivery queue uses the same persistent volume as local jobs. Temporary failures retry with increasing waits, including Slack's `Retry-After` when supplied. Keep the service at one replica so one worker publishes from that volume.
 
 From the linked checkout, `railway logs --service saadi --environment production` streams the same logs. Make improvements in the existing Saadi repo, test them, and deploy with `railway up --service saadi --environment production`. When a change affects the worker, update the laptop's script copy too.

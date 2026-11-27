@@ -18,10 +18,16 @@ public sealed record LocalTaskAssignment(string Id, string Lease, string Action,
 public sealed record LocalEvidence(string Path, int Line);
 public sealed record LocalCompletion(string Id, string Lease, string Summary, LocalEvidence[]? Evidence,
     bool Failed = false, bool PatchPrepared = false, string? Mode = null, FeedbackSubmission? Feedback = null);
+public sealed record SlackPublication(string? Published = null, string? Timestamp = null, int Attempts = 0,
+    DateTimeOffset? RetryAt = null, string? AttemptedStage = null, string? Failed = null);
 public sealed record LocalTask(string Id, string Project, string Action, string Prompt, string User, string Trigger,
     DateTimeOffset Created, string State = "queued", string? Lease = null, DateTimeOffset? LeaseEnd = null,
     int Attempts = 0, string? Summary = null, LocalEvidence[]? Evidence = null, bool PatchPrepared = false,
-    string? Topic = null, SlackConversation? Conversation = null, string? FeedbackAnchor = null);
+    string? Topic = null, SlackConversation? Conversation = null, string? FeedbackAnchor = null,
+    SlackPublication? Publication = null)
+{
+    internal string SlackStage => State switch { "queued" => "waiting", "running" => "working", _ => "result" };
+}
 
 public sealed class LocalTaskStore(Settings settings)
 {
@@ -31,7 +37,7 @@ public sealed class LocalTaskStore(Settings settings)
     private Dictionary<string, LocalTask>? tasks;
 
     public LocalTask? Submit(string project, string action, string prompt, string user, string trigger,
-        SlackConversation? conversation = null)
+        SlackConversation? conversation = null, string? immediateReply = null)
     {
         lock (gate)
         {
@@ -41,15 +47,20 @@ public sealed class LocalTaskStore(Settings settings)
 
             var now = DateTimeOffset.UtcNow;
             var updated = Fresh(existing, now);
-            if (updated.Values.Count(task => task.Project == project && task.State is "queued" or "running") >= 24)
+            if (immediateReply is null &&
+                updated.Values.Count(task => task.Project == project && task.State is "queued" or "running") >= 24)
                 return null;
             if (updated.Count >= 256)
             {
-                var oldest = updated.Values.Where(task => task.State is "completed" or "failed").MinBy(task => task.Created);
+                var oldest = updated.Values.Where(task => task.SlackStage == "result" &&
+                    (task.Publication is null || task.Publication.Published == "result" || task.Publication.Failed == "result"))
+                    .MinBy(task => task.Created);
                 if (oldest is null) return null;
                 updated.Remove(oldest.Id);
             }
-            var item = new LocalTask(Guid.NewGuid().ToString("N"), project, action, prompt, user, trigger, now, Conversation: conversation);
+            var item = new LocalTask(Guid.NewGuid().ToString("N"), project, action, prompt, user, trigger, now,
+                State: immediateReply is null ? "queued" : "completed", Summary: immediateReply, Conversation: conversation,
+                Publication: conversation is null ? null : new());
             updated[item.Id] = item;
             Save(updated);
             return item;
@@ -70,7 +81,7 @@ public sealed class LocalTaskStore(Settings settings)
     {
         lock (gate)
         {
-            return Load().Values.Where(item => item.User == user && item.Conversation?.Key == conversation
+            return Load().Values.Where(item => item.Action == "chat" && item.User == user && item.Conversation?.Key == conversation
                 && item.Created.AddDays(7) > DateTimeOffset.UtcNow).MaxBy(item => item.Created)?.Project;
         }
     }
@@ -156,12 +167,47 @@ public sealed class LocalTaskStore(Settings settings)
                 Prompt = "",
                 Summary = summary,
                 Evidence = result.Evidence ?? [],
-                PatchPrepared = result.PatchPrepared
+                PatchPrepared = result.PatchPrepared,
+                Publication = item.Publication ?? new()
             };
             Save(new(existing, StringComparer.Ordinal) { [item.Id] = completed });
             return (completed, true);
         }
     }
+
+    internal LocalTask? NextSlackPublication(DateTimeOffset now)
+    {
+        if (path is null) return null;
+        lock (gate)
+        {
+            var existing = Load();
+            var refreshed = existing.Values.Select(task => Refresh(task, now)).Where(task => task != existing[task.Id]).ToArray();
+            if (refreshed.Length > 0)
+            {
+                var updated = new Dictionary<string, LocalTask>(existing, StringComparer.Ordinal);
+                foreach (var task in refreshed) updated[task.Id] = task;
+                Save(updated);
+            }
+            return Load().Values.Where(task => task.Publication is { } publication &&
+                publication.Published != task.SlackStage && publication.Failed != task.SlackStage &&
+                (publication.RetryAt is null || publication.RetryAt <= now)).MinBy(task => task.Created);
+        }
+    }
+
+    internal void RecordSlackPublication(string id, SlackPublication publication)
+    {
+        lock (gate)
+        {
+            var existing = Load();
+            var task = existing[id];
+            Save(new(existing, StringComparer.Ordinal) { [id] = task with { Publication = publication } });
+        }
+    }
+
+    internal bool CanPublish(LocalTask task) => settings.LocalProjects.TryGetValue(task.Project, out var project) &&
+        project.SlackUserIds.Contains(task.User, StringComparer.Ordinal) &&
+        (task.Conversation is not { } conversation || conversation.Channel.StartsWith('D') ||
+            project.SlackChannelIds.Contains(conversation.Channel, StringComparer.Ordinal));
 
     public static string Render(LocalTask task)
     {
@@ -200,7 +246,8 @@ public sealed class LocalTaskStore(Settings settings)
         if (item.State is "completed" or "failed") return item;
         if (item.Created.AddDays(1) <= now || (item.State == "running" && item.LeaseEnd <= now && item.Attempts >= 3))
             return item with { State = "failed", Lease = null, LeaseEnd = null, Prompt = "",
-                Summary = "The laptop did not finish this task before it expired. Check that the worker is running and submit the task again." };
+                Summary = "The laptop did not finish this task before it expired. Check that the worker is running and submit the task again.",
+                Publication = item.Publication ?? new() };
         return item.State == "running" && item.LeaseEnd <= now
             ? item with { State = "queued", Lease = null, LeaseEnd = null }
             : item;

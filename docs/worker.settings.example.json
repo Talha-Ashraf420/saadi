@@ -3,7 +3,9 @@
   "project": "ORDERS",
   "projectRoot": "/path/to/the/project",
   "focusPaths": [],
-  "modelProvider": "codex",
+  "modelProvider": "hermes",
+  "hermesHome": "~/.hermes/profiles/saadi",
+  "hermesPython": "/path/to/the/hermes-environment/bin/python",
   "model": "",
   "allowPatches": false,
   "patchDirectory": "~/saadi-patches"

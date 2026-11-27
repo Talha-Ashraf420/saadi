@@ -8,6 +8,13 @@ namespace Saadi;
 
 public sealed record SlackContext(string[] Notes, bool ThreadsIncomplete);
 
+internal sealed class SlackRejected(string code) : IntegrationException("Slack rejected the request.")
+{
+    public string Code { get; } = code;
+}
+
+internal sealed class SlackInvalidResponse() : IntegrationException("Slack returned an invalid message response.");
+
 public sealed class SlackClient(HttpClient http, Settings settings)
 {
     public bool Verify(string timestamp, string signature, string body)
@@ -66,11 +73,14 @@ public sealed class SlackClient(HttpClient http, Settings settings)
     public async Task DeliverText(string user, string message, CancellationToken ct)
     {
         var conversation = await Call(HttpMethod.Post, "conversations.open", new { users = user }, ct);
-        var channel = conversation.GetProperty("channel").GetProperty("id").GetString();
-        await ReplyText(channel ?? throw new IntegrationException("Slack did not open a conversation."), null, message, ct);
+        if (!conversation.TryGetProperty("channel", out var channel) || channel.ValueKind != JsonValueKind.Object ||
+            !channel.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
+            id.GetString() is not { } channelId || !LocalTaskRules.ValidChannel(channelId))
+            throw new SlackInvalidResponse();
+        await ReplyText(channelId, null, message, ct);
     }
 
-    public async Task ReplyText(string channel, string? thread, string message, CancellationToken ct)
+    public async Task<string> ReplyText(string channel, string? thread, string message, CancellationToken ct)
     {
         var body = new Dictionary<string, object>
         {
@@ -81,14 +91,34 @@ public sealed class SlackClient(HttpClient http, Settings settings)
             ["unfurl_media"] = false
         };
         if (thread is not null) body["thread_ts"] = thread;
-        await Call(HttpMethod.Post, "chat.postMessage", body, ct);
+        var response = await Call(HttpMethod.Post, "chat.postMessage", body, ct);
+        if (response.TryGetProperty("ts", out var timestamp) && timestamp.ValueKind == JsonValueKind.String &&
+            timestamp.GetString() is { } ts && LocalTaskRules.ValidTimestamp(ts)) return ts;
+        throw new SlackInvalidResponse();
     }
+
+    internal Task UpdateText(string channel, string timestamp, string message, CancellationToken ct) =>
+        Call(HttpMethod.Post, "chat.update", new
+        {
+            channel,
+            ts = timestamp,
+            text = message.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;"),
+            parse = "full"
+        }, ct);
 
     private async Task<JsonElement> Call(HttpMethod method, string path, object? body, CancellationToken ct)
     {
         var response = await HttpJson.Send(http, method, HttpJson.Join(settings.Slack.ApiBase, path),
             new("Bearer", settings.Slack.BotToken), body, "Slack", ct);
-        if (!response.GetProperty("ok").GetBoolean()) throw new IntegrationException("Slack rejected the request.");
+        if (response.ValueKind != JsonValueKind.Object || !response.TryGetProperty("ok", out var ok))
+            throw new SlackInvalidResponse();
+        if (ok.ValueKind != JsonValueKind.True)
+        {
+            var code = response.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
+                ? error.GetString() ?? "" : "";
+            throw new SlackRejected(code.Length is > 0 and <= 64 && code.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')
+                ? code : "unknown");
+        }
         return response;
     }
 

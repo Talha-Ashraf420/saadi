@@ -133,7 +133,7 @@ class Upstream(BaseHTTPRequestHandler):
             return 200, {"ok": True, "channel": {"id": f"D{body['users']}"}}
         if path == "/slack-api/chat.postMessage":
             self.messages.append(body)
-            return 200, {"ok": True}
+            return 200, {"ok": True, "ts": f"123.{len(self.messages):06}"}
         if path == "/v1/chat/completions":
             if self.headers.get("Authorization") != "Bearer fake-model-key":
                 return 401, {}
@@ -232,7 +232,7 @@ def generate_env(upstream, store):
 
 
 @contextmanager
-def service(env):
+def service(env, logs=None):
     with socket.socket() as socket_for_port:
         socket_for_port.bind(("127.0.0.1", 0))
         port = socket_for_port.getsockname()[1]
@@ -260,6 +260,9 @@ def service(env):
         finally:
             process.terminate()
             process.wait(timeout=10)
+            if logs is not None:
+                log.seek(0)
+                logs.append(log.read())
 
 
 def submit(service_url, action, ticket="APP-123", auth=AUTH):

@@ -19,21 +19,61 @@ from smoke import Upstream, ROOT, service, http, slack_command, SIGNING_SECRET
 TOKEN = "local-test-worker-token-does-not-grant-live-access"
 SOURCE = "class Orders {\n  bool Loading => true;\n}\n"
 PATH = "api/Orders.cs"
+HERMES_MODEL_PATH = "/hermes-model/chat/completions"
 
 
 class WorkerUpstream(Upstream):
     messages = []
     model_inputs = []
+    deliveries = []
+    delivery_faults = []
+
+    def route(self, body=None):
+        if self.path in ("/slack-api/chat.postMessage", "/slack-api/chat.update"):
+            self.deliveries.append((self.path, body, time.monotonic()))
+            if self.delivery_faults:
+                status, payload, retry_after = self.delivery_faults.pop(0)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                if retry_after is not None:
+                    self.send_header("Retry-After", str(retry_after))
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode())
+                return
+        if self.path == HERMES_MODEL_PATH and body.get("stream"):
+            status, payload = self.answer(body)
+            assert status == 200
+            choice = payload["choices"][0]["message"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta, finish in ((choice, None), ({}, "stop")):
+                chunk = {"id": "chatcmpl-saadi-test", "object": "chat.completion.chunk", "created": 123,
+                         "model": body["model"], "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        super().route(body)
 
     def answer(self, body):
-        if self.path != "/local-model":
+        if self.path == "/slack-api/chat.update":
+            for index, message in enumerate(self.messages, 1):
+                if body["ts"] == f"123.{index:06}" and body["channel"] == message["channel"]:
+                    self.messages[index - 1] = {**message, **body}
+                    return 200, {"ok": True, "ts": body["ts"]}
+            return 200, {"ok": False, "error": "message_not_found"}
+        if self.path not in ("/local-model", HERMES_MODEL_PATH):
             return super().answer(body)
-        context = json.loads(body["messages"][1]["content"])
+        if self.path == HERMES_MODEL_PATH:
+            assert body["model"] == "test" and not body.get("tools")
+        context = json.loads(next(message["content"] for message in body["messages"] if message["role"] == "user"))
         self.model_inputs.append(context)
         if "Decide what the user wants" in body["messages"][0]["content"]:
             assert "files" not in context
             message = context["message"].lower()
-            if "hello" in message:
+            if "hello from hermes" in message:
+                result = {"intent": "reply", "summary": "Hello from the Hermes runtime!"}
+            elif "hello" in message:
                 result = {"intent": "reply", "summary": "Hi! How can I help with your work today?"}
             elif "false alarm" in message:
                 assert context["recentFindingAvailable"]
@@ -49,7 +89,9 @@ class WorkerUpstream(Upstream):
         }
         if "Propose a minimal patch" in body["messages"][0]["content"]:
             result["edits"] = [{"path": PATH, "before": "Loading => true", "after": "Loading => false"}]
-        return 200, {"choices": [{"message": {"content": json.dumps(result)}}]}
+        return 200, {"id": "chatcmpl-saadi-test", "object": "chat.completion", "created": 123, "model": body["model"],
+                     "choices": [{"index": 0, "finish_reason": "stop",
+                                  "message": {"role": "assistant", "content": json.dumps(result)}}]}
 
 
 def post_worker(url, route, body, token=TOKEN):
@@ -92,6 +134,20 @@ def worker(config):
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
+def wait_for(check, timeout=10):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.05)
+    raise AssertionError("Expected delivery did not happen")
+
+
+def messages_matching(text):
+    return [message for message in WorkerUpstream.messages if text in message["text"]]
+
+
 def check_chat(live, config, settings, base):
     assert slack_event(live, challenge="valid-challenge") == (200, {"challenge": "valid-challenge"})
     assert slack_event(live, challenge="invalid-challenge", valid=False)[0] == 401
@@ -104,9 +160,8 @@ def check_chat(live, config, settings, base):
     assert slack_event(live, incoming)[0] == 200
     assert slack_event(live, incoming)[0] == 200
     worker(config)
-    assert "Hi! How can I help" in WorkerUpstream.messages[-1]["text"]
-    assert WorkerUpstream.messages[-1]["channel"] == "DREQUESTER"
-    assert "thread_ts" not in WorkerUpstream.messages[-1]
+    greeting, = wait_for(lambda: messages_matching("Hi! How can I help"))
+    assert greeting["channel"] == "DREQUESTER" and "thread_ts" not in greeting
     assert post_worker(live, "ORDERS/claim", {})[0] == 204
 
     first = event("CAPPROVED", "101.001", "<@U99999> Why do orders keep loading?", event_type="app_mention")
@@ -114,13 +169,12 @@ def check_chat(live, config, settings, base):
     assert slack_event(live, first)[0] == 200
     assert slack_event(live, event("CAPPROVED", "101.001", "<@U99999> Why do orders keep loading?"))[0] == 200
     assert slack_event(live, follow_up)[0] == 200
-    before = len(WorkerUpstream.messages)
     worker(config)
     worker(config)
-    assert len(WorkerUpstream.messages) == before + 2
-    assert WorkerUpstream.messages[-1]["thread_ts"] == "101.001"
-    assert WorkerUpstream.messages[-1]["channel"] == "CAPPROVED"
-    assert "api/Orders.cs:2" in WorkerUpstream.messages[-1]["text"]
+    def answers():
+        matches = [message for message in messages_matching("api/Orders.cs:2") if message.get("thread_ts") == "101.001"]
+        return matches if len(matches) == 2 else None
+    assert all(message["channel"] == "CAPPROVED" for message in wait_for(answers))
     assert "Where exactly?" == WorkerUpstream.model_inputs[-1]["task"]
     assert "Why do orders keep loading?" == WorkerUpstream.model_inputs[-1]["recentTurns"][0]["user"]
 
@@ -130,7 +184,7 @@ def check_chat(live, config, settings, base):
     assert slack_event(live, event("CAPPROVED", "101.004",
         "That was a false alarm because the orders loading behavior is intended.", thread="101.001"))[0] == 200
     worker(config)
-    assert "marked that finding as a false alarm" in WorkerUpstream.messages[-1]["text"]
+    wait_for(lambda: messages_matching("marked that finding as a false alarm"))
     assert slack_event(live, event("CAPPROVED", "101.005", "Can you check the orders loading behavior again?", thread="101.001"))[0] == 200
     worker(config)
     assert any(note["verdict"] == "false-alarm" for note in WorkerUpstream.model_inputs[-1]["priorFeedback"])
@@ -149,7 +203,121 @@ print(json.dumps({'intent':'reply','summary':'Hello from the Codex setup!'}))
     config.write_text(json.dumps({**settings, "serverUrl": live, "modelProvider": "codex", "codexExecutable": str(codex)}))
     assert slack_event(live, event("DREQUESTER", "102.001", "Hello from Slack"))[0] == 200
     worker(config)
-    assert "Hello from the Codex setup!" in WorkerUpstream.messages[-1]["text"]
+    wait_for(lambda: messages_matching("Hello from the Codex setup!"))
+
+
+def check_hermes(live, config, settings, base, port):
+    profile = base / "hermes-profile"
+    profile.mkdir()
+    profile.joinpath("config.yaml").write_text(
+        f"model:\n  provider: custom\n  default: test\n  base_url: http://127.0.0.1:{port}/hermes-model\n")
+    python = os.environ.get("SAADI_TEST_HERMES_PYTHON")
+    if not python:
+        hermes = base / "hermes-python-stub"
+        hermes.write_text(f"#!{sys.executable}\n" + """import json, os, sys
+from pathlib import Path
+assert sys.argv[1] == '-I' and Path(sys.argv[2]).name == 'saadi_hermes.py'
+assert Path(os.environ['HERMES_HOME']).name == 'hermes-profile'
+assert not any(key.startswith('SAADI_') for key in os.environ)
+assert not any(Path.cwd().iterdir())
+data = json.load(sys.stdin)
+assert 'Hello from Hermes' in data['input'] and 'class Orders' not in data['input']
+print(json.dumps({'intent':'reply','summary':'Hello from the Hermes runtime!'}))
+""")
+        hermes.chmod(0o700)
+        python = str(hermes)
+    config.write_text(json.dumps({**settings, "serverUrl": live, "modelProvider": "hermes",
+                                  "hermesPython": python, "hermesHome": str(profile)}))
+    assert slack_event(live, event("DREQUESTER", "102.002", "Hello from Hermes"))[0] == 200
+    worker(config)
+    wait_for(lambda: messages_matching("Hello from the Hermes runtime!"))
+    if os.environ.get("SAADI_TEST_HERMES_PYTHON"):
+        assert slack_event(live, event("DREQUESTER", "102.003", "Why do orders keep loading?"))[0] == 200
+        worker(config)
+        wait_for(lambda: any(message["channel"] == "DREQUESTER" for message in messages_matching(f"{PATH}:2")))
+        assert WorkerUpstream.model_inputs[-1]["files"] == {PATH: SOURCE}
+
+
+def check_delivery(env):
+    mock = WorkerUpstream
+    channel, thread = "CAPPROVED", "110.001"
+    summary = "The delayed answer arrived."
+    logs = []
+    env = {**env, "Logging__LogLevel__Default": "Information",
+           "Saadi__LocalProjects__OTHER__SlackUserIds__0": "U56789",
+           "Saadi__LocalProjects__OTHER__WorkerToken": f"{TOKEN}-other"}
+    with service(env, logs) as live:
+        assert slack_event(live, event(channel, thread, "<@U99999> Could you explain?", event_type="app_mention"))[0] == 200
+        wait_for(lambda: messages_matching("Waiting for your laptop"))
+        status, job = post_worker(live, "ORDERS/claim", {})
+        assert status == 200
+        wait_for(lambda: messages_matching("I’m working on your request."))
+        faults = [(503, {"ok": False}, None), (429, {"ok": False}, 5)]
+        mock.delivery_faults.extend(faults)
+        result = {"id": job["id"], "lease": job["lease"], "summary": summary, "evidence": [], "mode": "reply"}
+        assert post_worker(live, "ORDERS/complete", result)[0] == 200
+        assert post_worker(live, "ORDERS/complete", result)[0] == 200
+        state_path = Path(env["Saadi__JobStorePath"] + ".local.json")
+        def scheduled_twice():
+            task = next(task for task in json.loads(state_path.read_text()) if task["id"] == result["id"])
+            return task["publication"]["attempts"] == 2
+        wait_for(scheduled_twice)
+        assert not messages_matching(summary)
+        limited_at = mock.deliveries[-1][2]
+
+    with service(env, logs) as live:
+        assert post_worker(live, "ORDERS/complete", result)[0] == 200
+        replies = wait_for(lambda: messages_matching(summary))
+        assert len(replies) == 1 and replies[0]["channel"] == channel and replies[0]["thread_ts"] == thread
+        sends = [entry for entry in mock.deliveries if entry[1]["text"] == summary]
+        assert len(sends) == 3 and all(path.endswith("chat.update") for path, _, _ in sends)
+        assert sends[-1][2] - limited_at >= 4.8
+        assert post_worker(live, "ORDERS/complete", result)[0] == 200
+        # A Slack error that requires fixing permission must be recorded and must never retry.
+        assert slack_event(live, event("DREQUESTER", "110.002", "Another question"))[0] == 200
+        wait_for(lambda: any(message["channel"] == "DREQUESTER" for message in messages_matching("Waiting for your laptop")))
+        status, job = post_worker(live, "ORDERS/claim", {})
+        assert status == 200
+        wait_for(lambda: any(message["channel"] == "DREQUESTER" for message in messages_matching("I’m working on your request.")))
+        bad_result = {**result, "id": job["id"], "lease": job["lease"], "summary": "A reply Slack denied."}
+        mock.delivery_faults.append((200, {"ok": False, "error": "missing_scope"}, None))
+        assert post_worker(live, "ORDERS/complete", bad_result)[0] == 200
+        def failed():
+            task = next(task for task in json.loads(state_path.read_text()) if task["id"] == job["id"])
+            return task["publication"].get("failed") == "result"
+        wait_for(failed)
+        assert sum(body["text"] == bad_result["summary"] for _, body, _ in mock.deliveries) == 1
+        assert sum(body["text"] == summary for _, body, _ in mock.deliveries) == 3
+
+        # If Slack was unavailable for the first status, the final answer can create the message.
+        mock.delivery_faults.append((503, {"ok": False}, None))
+        assert slack_event(live, event("DREQUESTER", "110.003", "A question during an outage"))[0] == 200
+        def waiting_to_retry():
+            return any(task["trigger"] == "message:DREQUESTER:110.003" and
+                       task["publication"].get("attemptedStage") == "waiting"
+                       for task in json.loads(state_path.read_text()))
+        wait_for(waiting_to_retry)
+        status, job = post_worker(live, "ORDERS/claim", {})
+        assert status == 200
+        after_outage = {**result, "id": job["id"], "lease": job["lease"], "summary": "Slack recovered."}
+        assert post_worker(live, "ORDERS/complete", after_outage)[0] == 200
+        reply, = wait_for(lambda: messages_matching(after_outage["summary"]))
+        assert reply["channel"] == "DREQUESTER" and "thread_ts" not in reply
+        assert [path for path, body, _ in mock.deliveries if body["text"] == after_outage["summary"]] == [
+            "/slack-api/chat.postMessage"]
+        ambiguous = event("DSECOND", "110.004", "Can you look at this project?", user="U56789")
+        assert slack_event(live, ambiguous)[0] == 200
+        assert slack_event(live, ambiguous)[0] == 200
+        clarification, = wait_for(lambda: messages_matching("Which project should I look at?"))
+        assert clarification["channel"] == "DSECOND"
+        assert post_worker(live, "ORDERS/claim", {})[0] == 204
+
+    trace = "\n".join(logs)
+    for entry in ("Slack result queued", "Slack delivery retry scheduled", "Reason=http_503", "Reason=http_429",
+                  "Slack delivery sent", "Stage=waiting", "Stage=working", "Stage=result",
+                  "Slack delivery failed", "Reason=missing_scope"):
+        assert entry in trace, entry
+    assert summary not in trace and bad_result["summary"] not in trace
 
 
 def main():
@@ -199,6 +367,7 @@ def main():
                 config.write_text(json.dumps({**settings, "serverUrl": live}))
                 worker(config)
                 assert list(WorkerUpstream.model_inputs[0]["files"]) == [PATH], WorkerUpstream.model_inputs
+                wait_for(lambda: messages_matching(job))
                 assert len(WorkerUpstream.messages) == 1
                 message = WorkerUpstream.messages[0]["text"]
                 assert "completed" in message and f"{PATH}:2" in message and "outside.ts" not in message
@@ -221,7 +390,7 @@ def main():
                 assert patch.is_file() and "Loading => false" in patch.read_text()
                 assert (source / PATH).read_text() == SOURCE
                 subprocess.run(["git", "apply", "--check", str(patch)], cwd=source, check=True)
-                assert draft + ".patch" in WorkerUpstream.messages[-1]["text"]
+                wait_for(lambda: messages_matching(draft + ".patch"))
 
                 leased, _ = submit_local(live, "task ORDERS verify lease handling", "lease")
                 code, assignment = post_worker(live, "ORDERS/claim", {})
@@ -233,12 +402,15 @@ def main():
                 prior = len(WorkerUpstream.messages)
                 assert post_worker(live, "ORDERS/complete", result)[0] == 200
                 assert post_worker(live, "ORDERS/complete", result)[0] == 200
+                wait_for(lambda: messages_matching("A completed test result."))
                 assert len(WorkerUpstream.messages) == prior + 1
                 check_chat(live, config, settings, base)
+                check_hermes(live, config, settings, base, port)
+            check_delivery(env)
         finally:
             mock.shutdown()
             thread.join()
-    print("Passed Slack-only startup, permission checks, laptop worker, local patch, restart, lease, conversation, feedback and Codex adapter tests.")
+    print("Passed Slack-only startup, permissions, laptop worker, local patches, leases, conversations, feedback, Codex, Hermes, and durable Slack delivery tests.")
 
 
 if __name__ == "__main__":
