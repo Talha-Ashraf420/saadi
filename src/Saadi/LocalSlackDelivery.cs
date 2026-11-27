@@ -113,6 +113,6 @@ internal sealed class LocalSlackDelivery(LocalTaskStore tasks, SlackClient slack
                 // The status message was deleted. Post in the original conversation.
             }
         }
-        return await slack.ReplyText(conversation.Channel, conversation.Thread, message, ct);
+        return await slack.ReplyText(conversation.Channel, SlackConversation.Parent(task), message, ct);
     }
 }

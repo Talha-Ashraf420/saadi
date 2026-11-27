@@ -11,8 +11,33 @@ public sealed class LocalProjectSettings
     public bool AllowPatches { get; init; }
 }
 
-public sealed record SlackConversation(string Key, string Channel, string? Thread);
-public sealed record ConversationTurn(string User, string Assistant);
+public sealed record SlackConversation(string Key, string Channel, string? Thread)
+{
+    internal static SlackConversation InThread(string team, string channel, string user, string parent) =>
+        new(channel.StartsWith('D') ? $"{team}:{channel}:dm:{user}:{parent}" : $"{team}:{channel}:thread:{parent}",
+            channel, parent);
+
+    internal static string? Parent(LocalTask task)
+    {
+        if (task.Conversation is not { } conversation) return null;
+        if (conversation.Thread is not null) return conversation.Thread;
+        var prefix = $"message:{conversation.Channel}:";
+        if (!task.Trigger.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        var parent = task.Trigger[prefix.Length..];
+        return LocalTaskRules.ValidTimestamp(parent) ? parent : null;
+    }
+
+    internal static LocalTask Migrate(LocalTask task)
+    {
+        if (task.Conversation is not { } conversation || Parent(task) is not { } parent) return task;
+        var team = conversation.Key.Split(':', 2)[0];
+        if (!conversation.Key.StartsWith($"{team}:{conversation.Channel}:{task.User}:", StringComparison.Ordinal))
+            return task;
+        var scope = InThread(team, conversation.Channel, task.User, parent);
+        return task with { Conversation = conversation with { Key = scope.Key } };
+    }
+}
+public sealed record ConversationTurn(string User, string Assistant, string Speaker = "you");
 public sealed record LocalTaskAssignment(string Id, string Lease, string Action, string Prompt, FeedbackLesson[]? PriorFeedback = null,
     ConversationTurn[]? ConversationHistory = null, bool AllowPatches = false, bool CanGiveFeedback = false);
 public sealed record LocalEvidence(string Path, int Line);
@@ -34,6 +59,8 @@ public sealed class LocalTaskStore(Settings settings)
     private readonly object gate = new();
     private readonly string? path = settings.Demo || settings.LocalProjects.Count == 0
         ? null : $"{Path.GetFullPath(settings.JobStorePath)}.local.json";
+    private readonly ThreadMemory memory = new(settings.Demo || settings.LocalProjects.Count == 0
+        ? null : $"{Path.GetFullPath(settings.JobStorePath)}.local-threads.json");
     private Dictionary<string, LocalTask>? tasks;
 
     public LocalTask? Submit(string project, string action, string prompt, string user, string trigger,
@@ -56,6 +83,7 @@ public sealed class LocalTaskStore(Settings settings)
                     (task.Publication is null || task.Publication.Published == "result" || task.Publication.Failed == "result"))
                     .MinBy(task => task.Created);
                 if (oldest is null) return null;
+                memory.Archive(oldest);
                 updated.Remove(oldest.Id);
             }
             var item = new LocalTask(Guid.NewGuid().ToString("N"), project, action, prompt, user, trigger, now,
@@ -77,12 +105,35 @@ public sealed class LocalTaskStore(Settings settings)
         }
     }
 
-    public string? ActiveProject(string conversation, string user)
+    internal (LocalTask? Task, bool Ignored) SubmitConversation(SlackConversation conversation, string user,
+        string trigger, string prompt, KeyValuePair<string, LocalProjectSettings>[] allowed, string[] named)
     {
         lock (gate)
         {
-            return Load().Values.Where(item => item.Action == "chat" && item.User == user && item.Conversation?.Key == conversation
-                && item.Created.AddDays(7) > DateTimeOffset.UtcNow).MaxBy(item => item.Created)?.Project;
+            var existing = Load();
+            if (conversation.Channel.StartsWith('D'))
+            {
+                var legacy = existing.Values.FirstOrDefault(task => task.User == user &&
+                    task.Conversation is { Thread: null } old && old.Channel == conversation.Channel &&
+                    old.Key.StartsWith($"{settings.Slack.TeamId}:", StringComparison.Ordinal) &&
+                    task.Publication?.Timestamp == conversation.Thread);
+                var olderKey = legacy?.Conversation?.Key ??
+                    memory.LegacyDirectMessageKey(settings.Slack.TeamId, conversation.Channel, user, conversation.Thread!);
+                if (olderKey is not null) conversation = conversation with { Key = olderKey };
+            }
+            var active = existing.Values.Where(task => task.Action == "chat" && task.Conversation?.Key == conversation.Key)
+                .MaxBy(task => task.Created)?.Project ?? memory.ProjectFor(conversation.Key);
+            if (active is not null && !allowed.Any(pair => pair.Key == active)) return (null, true);
+
+            var project = active ?? (named.Length == 1 ? named[0] : named.Length == 0 && allowed.Length == 1 ? allowed[0].Key : null);
+            if (active is not null && named.Length == 1 && named[0] != active)
+                return (Submit(active, "clarify", "", user, trigger, conversation,
+                    "Start a new Slack thread to ask about the other project."), false);
+            if (project is not null) return (Submit(project, "chat", prompt, user, trigger, conversation), false);
+
+            var names = allowed.Select(pair => string.IsNullOrWhiteSpace(pair.Value.Name) ? pair.Key : pair.Value.Name);
+            return (Submit(allowed[0].Key, "clarify", "", user, trigger, conversation,
+                $"Which project should I look at? Include its name in your question. I can help with {string.Join(", ", names)}."), false);
         }
     }
 
@@ -107,7 +158,7 @@ public sealed class LocalTaskStore(Settings settings)
             var updated = Fresh(existing, now);
             var busy = updated.Values.Where(task => task.State == "running" && task.Conversation is not null)
                 .Select(task => task.Conversation!.Key).ToHashSet(StringComparer.Ordinal);
-            var item = updated.Values.Where(task => task.Project == project && task.State == "queued" &&
+            var item = updated.Values.Where(task => task.Project == project && task.State == "queued" && CanPublish(task) &&
                 (task.Conversation is null || !busy.Contains(task.Conversation.Key))).MinBy(task => task.Created);
             if (item is null)
             {
@@ -116,18 +167,19 @@ public sealed class LocalTaskStore(Settings settings)
             }
             var lease = Guid.NewGuid().ToString("N");
             var previous = item.Conversation is null ? [] : updated.Values
-                .Where(task => task.Project == item.Project && task.User == item.User && task.State == "completed" &&
-                    task.Created < item.Created && task.Created.AddDays(7) > now &&
+                .Where(task => task.Project == item.Project && task.Action == "chat" && task.State == "completed" &&
+                    task.Created < item.Created &&
                     task.Conversation?.Key == item.Conversation.Key && task.Topic is not null && task.Summary is not null)
-                .OrderByDescending(task => task.Created).Take(5).Reverse().ToArray();
-            var anchor = previous.LastOrDefault(task => task.Evidence is { Length: > 0 })?.Id;
+                .ToArray();
+            var anchor = previous.Where(task => task.User == item.User && task.Evidence is { Length: > 0 })
+                .MaxBy(task => task.Created)?.Id;
             updated[item.Id] = item with
             {
                 State = "running", Lease = lease, LeaseEnd = now.AddMinutes(5), Attempts = item.Attempts + 1,
                 FeedbackAnchor = anchor
             };
             Save(updated);
-            var history = previous.Select(task => new ConversationTurn(Data.Clip(task.Topic, 750), Data.Clip(task.Summary, 1000))).ToArray();
+            var history = memory.For(item, previous);
             return new(item.Id, lease, item.Action, item.Prompt, ConversationHistory: history,
                 AllowPatches: settings.LocalProjects[project].AllowPatches, CanGiveFeedback: anchor is not null);
         }
@@ -142,7 +194,7 @@ public sealed class LocalTaskStore(Settings settings)
             if (item is null || item.Project != project || item.Lease != result.Lease)
                 return null;
             if (item.State is "completed" or "failed") return (item, false);
-            if (item.State != "running" || item.LeaseEnd <= DateTimeOffset.UtcNow ||
+            if (item.State != "running" || item.LeaseEnd <= DateTimeOffset.UtcNow || !CanPublish(item) ||
                 result.PatchPrepared && (item.Action is not ("local-fix" or "chat") || !settings.LocalProjects[project].AllowPatches))
                 return null;
             var summary = result.Summary.Trim();
@@ -190,6 +242,7 @@ public sealed class LocalTaskStore(Settings settings)
             }
             return Load().Values.Where(task => task.Publication is { } publication &&
                 publication.Published != task.SlackStage && publication.Failed != task.SlackStage &&
+                (task.SlackStage == "result" || task.Created.AddSeconds(settings.Slack.ProgressDelaySeconds) <= now) &&
                 (publication.RetryAt is null || publication.RetryAt <= now)).MinBy(task => task.Created);
         }
     }
@@ -206,8 +259,9 @@ public sealed class LocalTaskStore(Settings settings)
 
     internal bool CanPublish(LocalTask task) => settings.LocalProjects.TryGetValue(task.Project, out var project) &&
         project.SlackUserIds.Contains(task.User, StringComparer.Ordinal) &&
-        (task.Conversation is not { } conversation || conversation.Channel.StartsWith('D') ||
-            project.SlackChannelIds.Contains(conversation.Channel, StringComparer.Ordinal));
+        (task.Conversation is not { } conversation ||
+            conversation.Key.StartsWith($"{settings.Slack.TeamId}:", StringComparison.Ordinal) &&
+            (conversation.Channel.StartsWith('D') || project.SlackChannelIds.Contains(conversation.Channel, StringComparer.Ordinal)));
 
     public static string Render(LocalTask task)
     {
@@ -230,6 +284,7 @@ public sealed class LocalTaskStore(Settings settings)
     }
 
     private Dictionary<string, LocalTask> Load() => tasks ??= (path is null ? [] : StateFile.Read<LocalTask>(path))
+        .Select(SlackConversation.Migrate)
         .ToDictionary(item => item.Id, StringComparer.Ordinal);
 
     private void Save(Dictionary<string, LocalTask> updated)

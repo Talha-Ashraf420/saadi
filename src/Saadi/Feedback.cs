@@ -120,7 +120,7 @@ public sealed partial class FeedbackStore
     private static string Verdict(Entry entry) =>
         entry.Votes.All(vote => vote.Verdict == entry.Votes[0].Verdict) ? entry.Votes[0].Verdict : "conflicted";
 
-    private static HashSet<string> Terms(string text) => WordPattern().Matches(text.ToLowerInvariant())
+    internal static HashSet<string> Terms(string text) => WordPattern().Matches(text.ToLowerInvariant())
         .Select(word => word.Value).Where(word => !CommonTerms.Contains(word)).Distinct(StringComparer.Ordinal).Take(128).ToHashSet(StringComparer.Ordinal);
 
     [GeneratedRegex("^[a-f0-9]{32}(:[1-5])?$")]

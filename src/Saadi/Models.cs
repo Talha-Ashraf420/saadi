@@ -59,6 +59,8 @@ public sealed class Settings
             throw new InvalidOperationException("Enter the Slack bot's member ID.");
         if (!ValidEndpoint(Slack.ApiBase))
             throw new InvalidOperationException("Configure a valid Slack API endpoint.");
+        if (Slack.ProgressDelaySeconds is < 0 or > 120)
+            throw new InvalidOperationException("Set the Slack progress delay to between 0 and 120 seconds.");
         if (LocalProjects.Count > 0)
         {
             if (Slack.SigningSecret.Length == 0)
@@ -134,6 +136,7 @@ public sealed class SlackSettings
     public string BotUserId { get; init; } = "";
     public string SigningSecret { get; init; } = "";
     public string BotToken { get; init; } = "";
+    public int ProgressDelaySeconds { get; init; } = 10;
 }
 public sealed class GitHubSettings
 {

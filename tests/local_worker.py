@@ -1,5 +1,6 @@
 """Exercise the Slack gateway and a real worker process against a private local folder."""
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -162,11 +163,15 @@ def check_chat(live, config, settings, base):
     assert slack_event(live, incoming)[0] == 200
     worker(config)
     greeting, = wait_for(lambda: messages_matching("Hi! How can I help"))
-    assert greeting["channel"] == "DREQUESTER" and "thread_ts" not in greeting
+    assert greeting["channel"] == "DREQUESTER" and greeting["thread_ts"] == "100.005"
+    assert greeting["reply_broadcast"] is False
+    assert [body["text"] for _, body, _ in WorkerUpstream.deliveries
+            if body.get("thread_ts") == "100.005"] == [greeting["text"]]
     assert post_worker(live, "ORDERS/claim", {})[0] == 204
 
     first = event("CAPPROVED", "101.001", "<@U99999> Why do orders keep loading?", event_type="app_mention")
-    follow_up = event("CAPPROVED", "101.002", "Where exactly?", thread="101.001")
+    follow_up = event("CAPPROVED", "101.002", "<@U99999> Where exactly?", event_type="app_mention",
+                      thread="101.001", user="U56789")
     assert slack_event(live, first)[0] == 200
     assert slack_event(live, event("CAPPROVED", "101.001", "<@U99999> Why do orders keep loading?"))[0] == 200
     assert slack_event(live, follow_up)[0] == 200
@@ -177,16 +182,21 @@ def check_chat(live, config, settings, base):
         return matches if len(matches) == 2 else None
     assert all(message["channel"] == "CAPPROVED" for message in wait_for(answers))
     assert "Where exactly?" == WorkerUpstream.model_inputs[-1]["task"]
-    assert "Why do orders keep loading?" == WorkerUpstream.model_inputs[-1]["recentTurns"][0]["user"]
+    earlier, = WorkerUpstream.model_inputs[-1]["recentTurns"]
+    assert earlier["user"] == "Why do orders keep loading?" and earlier["speaker"] == "teammate"
+    assert f"{PATH}:2" in earlier["assistant"]
 
-    # Ordinary replies from people who have not started this conversation do not trigger Saadi.
+    # Neither participant's remarks to teammates summon Saadi.
     assert slack_event(live, event("CAPPROVED", "101.003", "Hi", thread="101.001", user="U56789"))[0] == 200
+    assert slack_event(live, event("CAPPROVED", "101.006", "Please send me the screenshot", thread="101.001"))[0] == 200
     assert post_worker(live, "ORDERS/claim", {})[0] == 204
     assert slack_event(live, event("CAPPROVED", "101.004",
-        "That was a false alarm because the orders loading behavior is intended.", thread="101.001"))[0] == 200
+        "<@U99999> That was a false alarm because the orders loading behavior is intended.",
+        event_type="app_mention", thread="101.001"))[0] == 200
     worker(config)
     wait_for(lambda: messages_matching("marked that finding as a false alarm"))
-    assert slack_event(live, event("CAPPROVED", "101.005", "Can you check the orders loading behavior again?", thread="101.001"))[0] == 200
+    assert slack_event(live, event("CAPPROVED", "101.005", "<@U99999> Can you check the orders loading behavior again?",
+                                   event_type="app_mention", thread="101.001"))[0] == 200
     worker(config)
     assert any(note["verdict"] == "false-alarm" for note in WorkerUpstream.model_inputs[-1]["priorFeedback"])
 
@@ -281,12 +291,14 @@ def check_delivery(env):
     channel, thread = "CAPPROVED", "110.001"
     summary = "The delayed answer arrived."
     logs = []
-    env = {**env, "Logging__LogLevel__Default": "Information",
+    env = {**env, "Logging__LogLevel__Default": "Information", "Saadi__Slack__ProgressDelaySeconds": "2",
            "Saadi__LocalProjects__OTHER__SlackUserIds__0": "U56789",
            "Saadi__LocalProjects__OTHER__WorkerToken": f"{TOKEN}-other"}
     with service(env, logs) as live:
+        requested_at = time.monotonic()
         assert slack_event(live, event(channel, thread, "<@U99999> Could you explain?", event_type="app_mention"))[0] == 200
         wait_for(lambda: messages_matching("Waiting for your laptop"))
+        assert mock.deliveries[-1][2] - requested_at >= 1.8
         status, job = post_worker(live, "ORDERS/claim", {})
         assert status == 200
         wait_for(lambda: messages_matching("I’m working on your request."))
@@ -303,7 +315,7 @@ def check_delivery(env):
         assert not messages_matching(summary)
         limited_at = mock.deliveries[-1][2]
 
-    with service(env, logs) as live:
+    with service({**env, "Saadi__Slack__ProgressDelaySeconds": "0"}, logs) as live:
         assert post_worker(live, "ORDERS/complete", result)[0] == 200
         replies = wait_for(lambda: messages_matching(summary))
         assert len(replies) == 1 and replies[0]["channel"] == channel and replies[0]["thread_ts"] == thread
@@ -340,14 +352,14 @@ def check_delivery(env):
         after_outage = {**result, "id": job["id"], "lease": job["lease"], "summary": "Slack recovered."}
         assert post_worker(live, "ORDERS/complete", after_outage)[0] == 200
         reply, = wait_for(lambda: messages_matching(after_outage["summary"]))
-        assert reply["channel"] == "DREQUESTER" and "thread_ts" not in reply
+        assert reply["channel"] == "DREQUESTER" and reply["thread_ts"] == "110.003"
         assert [path for path, body, _ in mock.deliveries if body["text"] == after_outage["summary"]] == [
             "/slack-api/chat.postMessage"]
         ambiguous = event("DSECOND", "110.004", "Can you look at this project?", user="U56789")
         assert slack_event(live, ambiguous)[0] == 200
         assert slack_event(live, ambiguous)[0] == 200
         clarification, = wait_for(lambda: messages_matching("Which project should I look at?"))
-        assert clarification["channel"] == "DSECOND"
+        assert clarification["channel"] == "DSECOND" and clarification["thread_ts"] == "110.004"
         assert post_worker(live, "ORDERS/claim", {})[0] == 204
 
     trace = "\n".join(logs)
@@ -356,6 +368,86 @@ def check_delivery(env):
                   "Slack delivery failed", "Reason=missing_scope"):
         assert entry in trace, entry
     assert summary not in trace and bad_result["summary"] not in trace
+
+
+def check_thread_memory(env, base):
+    jobs = str(base / "old-thread-jobs.json")
+    state_path = Path(jobs + ".local.json")
+    other_token = f"{TOKEN}-other"
+    env = {**env, "Saadi__JobStorePath": jobs,
+           "Saadi__LocalProjects__OTHER__WorkerToken": other_token,
+           "Saadi__LocalProjects__OTHER__SlackUserIds__0": "U34567",
+           "Saadi__LocalProjects__OTHER__SlackUserIds__1": "U56789",
+           "Saadi__LocalProjects__OTHER__SlackChannelIds__0": "CAPPROVED"}
+    now = datetime.now(timezone.utc)
+
+    def seed(number, days, **details):
+        return {"id": f"{number:032x}", "project": "ORDERS", "user": "U12345", "action": "task",
+                "trigger": f"seed-{number}", "prompt": "", "created": (now - timedelta(days=days)).isoformat(),
+                "summary": "Unrelated archived work.", "state": "completed", **details}
+
+    room = {"key": "T12345:CAPPROVED:U12345:210.001", "channel": "CAPPROVED", "thread": "210.001"}
+    legacy_dm = {"key": "T12345:DLEGACY:U12345:dm", "channel": "DLEGACY", "thread": None}
+    old_question = "Why did we keep the checkout loading guard?"
+    state = [
+        seed(1, 70, action="chat", topic=old_question, conversation=room,
+             summary="We kept the checkout guard while investigating the empty response.",
+             evidence=[{"path": PATH, "line": 2}]),
+        seed(2, 65, action="chat", topic="Private topic for the original author.", conversation=legacy_dm,
+             trigger="message:DLEGACY:211.001", publication={"published": "result", "timestamp": "211.002"}),
+        *[seed(i, 30 + i, action="chat", topic=f"Later thread update {i}", conversation=room)
+          for i in range(3, 11)],
+        *[seed(i, 2) for i in range(11, 257)]
+    ]
+    state_path.write_text(json.dumps(state))
+
+    def claim(live):
+        status, job = post_worker(live, "ORDERS/claim", {})
+        assert status == 200, job
+        return job
+
+    def complete(live, job, summary):
+        assert post_worker(live, "ORDERS/complete", {
+            "id": job["id"], "lease": job["lease"], "summary": summary, "evidence": [], "mode": "reply"
+        })[0] == 200
+
+    with service(env) as live:
+        # Submitting a new root message evicts the oldest completed task into thread memory.
+        assert slack_event(live, event("DLEGACY", "211.003", "Start a fresh private topic"))[0] == 200
+        job = claim(live)
+        assert job["conversationHistory"] == []
+        complete(live, job, "A fresh private reply.")
+        reply, = wait_for(lambda: messages_matching("A fresh private reply."))
+        assert reply["thread_ts"] == "211.003"
+        assert all(task["id"] != state[0]["id"] for task in json.loads(state_path.read_text()))
+
+    with service(env) as live:
+        # Access to another project in the same channel is insufficient for this thread.
+        assert slack_event(live, event("CAPPROVED", "210.100", "<@U99999> Which file?",
+                                       event_type="app_mention", thread="210.001", user="U34567"))[0] == 200
+        assert post_worker(live, "ORDERS/claim", {})[0] == 204
+        assert post_worker(live, "OTHER/claim", {}, other_token)[0] == 204
+
+        assert slack_event(live, event("CAPPROVED", "210.101", "<@U99999> Which file did you mean?",
+                                       event_type="app_mention", thread="210.001", user="U56789"))[0] == 200
+        job = claim(live)
+        remembered = job["conversationHistory"]
+        assert remembered[0]["user"] == old_question and remembered[0]["speaker"] == "teammate"
+        assert f"{PATH}:2" in remembered[0]["assistant"]
+        assert len(remembered) > 5 and all("Private topic" not in turn["user"] for turn in remembered)
+        assert job["canGiveFeedback"] is False
+        complete(live, job, "The teammate recovered the checkout file.")
+        reply, = wait_for(lambda: messages_matching("The teammate recovered the checkout file."))
+        assert reply["thread_ts"] == "210.001"
+
+        # An archived legacy DM can still be continued under its original bot reply.
+        assert slack_event(live, event("DLEGACY", "211.004", "What did you say earlier?", thread="211.002"))[0] == 200
+        job = claim(live)
+        earlier, = job["conversationHistory"]
+        assert earlier["user"] == state[1]["topic"] and earlier["speaker"] == "you"
+        complete(live, job, "A reply in a legacy DM thread.")
+        reply, = wait_for(lambda: messages_matching("A reply in a legacy DM thread."))
+        assert reply["thread_ts"] == "211.002"
 
 
 def main():
@@ -446,10 +538,11 @@ def main():
                 check_hermes(live, config, settings, base, port)
                 check_claude(live, config, settings, base)
             check_delivery(env)
+            check_thread_memory(env, base)
         finally:
             mock.shutdown()
             thread.join()
-    print("Passed Slack-only startup, permissions, laptop worker, local patches, leases, conversations, feedback, model adapters, and durable Slack delivery tests.")
+    print("Passed Slack startup, permissions, laptop worker, patches, leases, quiet threads, persistent history, feedback, model adapters, and durable delivery tests.")
 
 
 if __name__ == "__main__":

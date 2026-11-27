@@ -44,15 +44,9 @@ internal static class SlackEvents
                 return Results.Ok();
 
             var direct = channel.StartsWith('D') && Field(message, "channel_type") == "im" && type == "message";
-            if (channel.StartsWith('D') && !direct) return Results.Ok();
             var tag = settings.Slack.BotUserId.Length == 0 ? "" : $"<@{settings.Slack.BotUserId}>";
             var mentioned = type == "app_mention" && tag.Length > 0 && raw.Contains(tag, StringComparison.Ordinal);
-            var thread = direct ? (priorThread.Length == 0 ? null : priorThread) : (priorThread.Length == 0 ? ts : priorThread);
-            var key = $"{settings.Slack.TeamId}:{channel}:{user}:{(direct ? "dm" : thread)}";
-            var active = local.ActiveProject(key, user);
-            if (!direct && !mentioned && (priorThread.Length == 0 || active is null ||
-                (tag.Length > 0 && raw.Contains(tag, StringComparison.Ordinal)))) return Results.Ok();
-            if (!direct && (Field(message, "channel_type") == "mpim" || Field(message, "channel_type") == "im"))
+            if (!direct && (!mentioned || channel.StartsWith('D') || Field(message, "channel_type") is "mpim" or "im"))
                 return Results.Ok();
 
             var allowed = settings.LocalProjects
@@ -63,17 +57,12 @@ internal static class SlackEvents
             if (!LocalTaskRules.ValidPrompt(text))
                 return Results.Ok();
 
-            var named = allowed.Where(pair => MentionsName(text, pair.Key) || MentionsName(text, pair.Value.Name)).ToArray();
-            var project = named.Length == 1 ? named[0].Key
-                : named.Length == 0 && active is not null && allowed.Any(pair => pair.Key == active) ? active
-                : allowed.Length == 1 ? allowed[0].Key : null;
-            var conversation = new SlackConversation(key, channel, thread);
+            var named = allowed.Where(pair => MentionsName(text, pair.Key) || MentionsName(text, pair.Value.Name))
+                .Select(pair => pair.Key).ToArray();
+            var conversation = SlackConversation.InThread(settings.Slack.TeamId, channel, user, priorThread.Length == 0 ? ts : priorThread);
             var trigger = $"message:{channel}:{ts}";
-            var task = project is null
-                ? local.Submit(allowed[0].Key, "clarify", "", user, trigger, conversation,
-                    $"Which project should I look at? Include its name in your question. I can help with {string.Join(", ",
-                        allowed.Select(pair => string.IsNullOrWhiteSpace(pair.Value.Name) ? pair.Key : pair.Value.Name))}.")
-                : local.Submit(project, "chat", text, user, trigger, conversation);
+            var (task, ignored) = local.SubmitConversation(conversation, user, trigger, text, allowed, named);
+            if (ignored) return Results.Ok();
             if (task is null) return Results.StatusCode(503);
             log.LogInformation("Slack conversation task {JobId} for {Project} accepted ({State}).", task.Id, task.Project, task.State);
             return Results.Ok();

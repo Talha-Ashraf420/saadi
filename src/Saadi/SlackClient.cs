@@ -90,7 +90,11 @@ public sealed class SlackClient(HttpClient http, Settings settings)
             ["unfurl_links"] = false,
             ["unfurl_media"] = false
         };
-        if (thread is not null) body["thread_ts"] = thread;
+        if (thread is not null)
+        {
+            body["thread_ts"] = thread;
+            body["reply_broadcast"] = false;
+        }
         var response = await Call(HttpMethod.Post, "chat.postMessage", body, ct);
         if (response.TryGetProperty("ts", out var timestamp) && timestamp.ValueKind == JsonValueKind.String &&
             timestamp.GetString() is { } ts && LocalTaskRules.ValidTimestamp(ts)) return ts;
