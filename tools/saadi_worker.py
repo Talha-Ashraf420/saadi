@@ -200,11 +200,39 @@ def save_patch(job_id, output_dir, proposed, source):
             temp.unlink()
 
 
+def claude_reply(config, prompt, supplied):
+    command = [config["claudeExecutable"], "--print", "--safe-mode", "--output-format", "json",
+               "--tools", "", "--disallowed-tools", "*", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+               "--permission-mode", "dontAsk", "--no-session-persistence", "--max-turns", "1",
+               "--append-system-prompt", prompt]
+    if config.get("model"):
+        command += ["--model", config["model"]]
+    child_env = {key: value for key, value in os.environ.items()
+                 if not key.upper().startswith("SAADI_") and key.upper() != "CLAUDE_CODE_OAUTH_TOKEN"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="saadi-claude-") as directory:
+            result = subprocess.run(command, input=supplied, text=True, encoding="utf-8", cwd=directory,
+                                    env=child_env, capture_output=True, timeout=105, check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        raise WorkerError("Claude Code could not start or finish on the laptop.") from None
+    if result.returncode != 0:
+        raise WorkerError("Claude Code could not answer. Check that it is up to date and signed in on the laptop.")
+    try:
+        reply = json.loads(result.stdout) if len(result.stdout) <= 128_000 else None
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict) or reply.get("type") != "result" or reply.get("is_error") is not False:
+        raise WorkerError("Claude Code did not complete the request. Check its model and sign-in on the laptop.")
+    return reply.get("result")
+
+
 def model_json(config, instructions, context):
     prompt = SYSTEM + "\n" + instructions
     supplied = json.dumps(context, ensure_ascii=False)
     provider = config.get("modelProvider", "chat-completions")
-    if provider == "hermes":
+    if provider == "claude-code":
+        content = claude_reply(config, prompt, supplied)
+    elif provider == "hermes":
         context_env = {key: value for key, value in os.environ.items()
                        if not key.upper().startswith(("SAADI_", "HERMES_"))
                        and key.upper() not in ("PYTHONPATH", "PYTHONHOME")}
@@ -338,7 +366,14 @@ def validate(config):
         raise WorkerError("Set the uppercase project key in the worker settings.")
     config["serverUrl"] = endpoint(config.get("serverUrl"))
     provider = config.get("modelProvider", "chat-completions")
-    if provider == "hermes":
+    if provider == "claude-code":
+        claude = config.get("claudeExecutable") or "claude"
+        if not isinstance(claude, str) or not (executable := shutil.which(os.path.expanduser(claude))):
+            raise WorkerError("Set claudeExecutable to her installed Claude Code command or put claude on PATH.")
+        if config.get("model") is not None and not isinstance(config["model"], str):
+            raise WorkerError("Set a Claude model name or leave it blank for the account default.")
+        config["claudeExecutable"] = str(Path(executable).absolute())
+    elif provider == "hermes":
         if config.get("model") is not None and not isinstance(config["model"], str):
             raise WorkerError("Set a Hermes model name or leave it blank for the profile default.")
         python = config.get("hermesPython")
@@ -363,7 +398,7 @@ def validate(config):
         if not isinstance(config.get("model"), str) or not config["model"].strip():
             raise WorkerError("Set the model name.")
     else:
-        raise WorkerError("Set modelProvider to hermes, codex, or chat-completions.")
+        raise WorkerError("Set modelProvider to hermes, claude-code, codex, or chat-completions.")
     if urlsplit(config["serverUrl"]).query:
         raise WorkerError("The Saadi server URL must not include query parameters.")
     root = Path(config.get("projectRoot", "")).expanduser().resolve()

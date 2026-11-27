@@ -128,9 +128,10 @@ def event(channel, ts, text, *, event_type="message", thread=None, user="U12345"
     return values
 
 
-def worker(config):
+def worker(config, extra_env=None):
     result = subprocess.run([sys.executable, str(ROOT / "tools/saadi_worker.py"), "--config", str(config), "--once"],
-                            env={**os.environ, "SAADI_WORKER_TOKEN": TOKEN}, capture_output=True, text=True, timeout=20)
+                            env={**os.environ, "SAADI_WORKER_TOKEN": TOKEN, **(extra_env or {})},
+                            capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
@@ -236,6 +237,43 @@ print(json.dumps({'intent':'reply','summary':'Hello from the Hermes runtime!'}))
         worker(config)
         wait_for(lambda: any(message["channel"] == "DREQUESTER" for message in messages_matching(f"{PATH}:2")))
         assert WorkerUpstream.model_inputs[-1]["files"] == {PATH: SOURCE}
+
+
+def check_claude(live, config, settings, base):
+    claude = base / "claude-stub"
+    claude.write_text(f"#!{sys.executable}\n" + """import json, os, sys
+from pathlib import Path
+assert '--safe-mode' in sys.argv and '--no-session-persistence' in sys.argv
+assert sys.argv[sys.argv.index('--tools') + 1] == ''
+assert sys.argv[sys.argv.index('--disallowed-tools') + 1] == '*'
+assert json.loads(sys.argv[sys.argv.index('--mcp-config') + 1]) == {'mcpServers': {}}
+assert '--model' not in sys.argv
+assert not any(key.startswith('SAADI_') or key == 'CLAUDE_CODE_OAUTH_TOKEN' for key in os.environ)
+assert not any(Path.cwd().iterdir())
+context = json.load(sys.stdin)
+if 'message' in context:
+    assert 'files' not in context
+    if context['message'] == 'Hello from Claude':
+        answer = {'intent': 'reply', 'summary': 'Hello from Claude Code!'}
+    else:
+        assert context['message'] == 'Why do orders keep loading?'
+        answer = {'intent': 'project', 'query': 'orders loading flag'}
+else:
+    assert list(context['files']) == ['api/Orders.cs'] and 'class Orders' in context['files']['api/Orders.cs']
+    answer = {'summary': 'Claude found the loading flag.', 'evidence': [{'path': 'api/Orders.cs', 'line': 2}]}
+print(json.dumps({'type': 'result', 'is_error': False, 'result': json.dumps(answer)}))
+""")
+    claude.chmod(0o700)
+    config.write_text(json.dumps({**settings, "serverUrl": live, "modelProvider": "claude-code",
+                                  "claudeExecutable": str(claude), "model": ""}))
+    extra_env = {"CLAUDE_CODE_OAUTH_TOKEN": "fake-token-must-stay-out-of-the-child"}
+    assert slack_event(live, event("DREQUESTER", "103.001", "Hello from Claude"))[0] == 200
+    worker(config, extra_env)
+    wait_for(lambda: messages_matching("Hello from Claude Code!"))
+    assert slack_event(live, event("DREQUESTER", "103.002", "Why do orders keep loading?"))[0] == 200
+    worker(config, extra_env)
+    reply, = wait_for(lambda: messages_matching("Claude found the loading flag."))
+    assert reply["channel"] == "DREQUESTER" and f"{PATH}:2" in reply["text"]
 
 
 def check_delivery(env):
@@ -406,11 +444,12 @@ def main():
                 assert len(WorkerUpstream.messages) == prior + 1
                 check_chat(live, config, settings, base)
                 check_hermes(live, config, settings, base, port)
+                check_claude(live, config, settings, base)
             check_delivery(env)
         finally:
             mock.shutdown()
             thread.join()
-    print("Passed Slack-only startup, permissions, laptop worker, local patches, leases, conversations, feedback, Codex, Hermes, and durable Slack delivery tests.")
+    print("Passed Slack-only startup, permissions, laptop worker, local patches, leases, conversations, feedback, model adapters, and durable Slack delivery tests.")
 
 
 if __name__ == "__main__":
