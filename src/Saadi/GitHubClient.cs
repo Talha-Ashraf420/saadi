@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -6,13 +7,16 @@ using System.Text.RegularExpressions;
 
 namespace Saadi;
 
-public sealed class GitHubClient(HttpClient http, Settings settings)
+public sealed partial class GitHubClient(HttpClient http, Settings settings)
 {
     private GitHubSettings Config => settings.GitHub;
 
-    public async Task<RepoSnapshot> Snapshot(RepoSettings repo, string question, AuthenticationHeaderValue auth, CancellationToken ct)
+    public async Task<RepoSnapshot> Snapshot(RepoSettings repo, string question, AuthenticationHeaderValue auth, CancellationToken ct,
+        string? branch = null, string? expectedHead = null)
     {
-        var version = await Version(repo.Name, auth, ct);
+        var version = branch is null ? await Version(repo.Name, auth, ct) : await ReadVersion(repo.Name, branch, auth, ct);
+        if (expectedHead is not null && version.Commit != expectedHead)
+            throw new IntegrationException("The pull request changed. Use a finding from the current review.");
         var entries = await Call(HttpMethod.Get, $"repos/{repo.Name}/git/trees/{version.Tree}?recursive=1", auth, null, ct);
         var words = Regex.Matches(question.ToLowerInvariant(), "[a-z][a-z0-9]{3,}")
             .Select(x => x.Value).Distinct().Take(48).ToArray();
@@ -40,7 +44,7 @@ public sealed class GitHubClient(HttpClient http, Settings settings)
             size += source.Content.Length;
             sources.Add(source);
         }
-        return new(repo.Name, version.Branch, version.Commit, version.Tree, sources.ToArray());
+        return new(repo.Name, version.Branch, version.Commit, version.Tree, sources.ToArray(), branch is null);
     }
 
     public async Task<Source?> Wiki(WikiSettings wiki, AuthenticationHeaderValue auth, CancellationToken ct)
@@ -65,14 +69,30 @@ public sealed class GitHubClient(HttpClient http, Settings settings)
         return new("Bearer", token.GetProperty("token").GetString());
     }
 
-    public async Task<string> OpenDraft(RepoSnapshot repo, Ticket ticket, string summary, IReadOnlyDictionary<string, string> changes,
-        string jobId, CancellationToken ct)
+    public Task<PublishedDraft> OpenFixDraft(RepoSnapshot repo, Ticket ticket, string summary,
+        IReadOnlyDictionary<string, string> changes, string jobId, CancellationToken ct) =>
+        Publish(repo, $"saadi/{ticket.Key.ToLowerInvariant()}-{jobId}",
+            $"[{ticket.Key}] {Data.Clip(ticket.Title.ReplaceLineEndings(" "), 130)}",
+            $"fix: proposed fix for {ticket.Key}",
+            $"Source: {ticket.Url}\n\nProposed change:\n\n{Quote(summary)}\n\nVerification: Saadi tracks configured checks on this draft's commit. Review the diff before merging.",
+            changes, ct);
+
+    public Task<PublishedDraft> OpenWikiDraft(RepoSnapshot repo, string key, string path, string markdown,
+        string summary, string jobId, CancellationToken ct) =>
+        Publish(repo, $"saadi/wiki-{key.ToLowerInvariant()}-{jobId}", $"[{key}] Update project wiki",
+            $"docs: update {key} project wiki",
+            $"Proposed documentation changes:\n\n{Quote(summary)}\n\nVerify the cited sources before merging this page.",
+            new Dictionary<string, string> { [path] = markdown }, ct);
+
+    private async Task<PublishedDraft> Publish(RepoSnapshot repo, string branch, string title, string message, string body,
+        IReadOnlyDictionary<string, string> changes, CancellationToken ct)
     {
         var auth = await Authenticate(ct);
         var prefix = $"repos/{repo.Name}";
-        var head = await Version(repo.Name, auth, ct);
+        var head = repo.UseDefaultBranch ? await Version(repo.Name, auth, ct)
+            : await ReadVersion(repo.Name, repo.Branch, auth, ct);
         if (head.Commit != repo.Commit || head.Branch != repo.Branch)
-            throw new IntegrationException("The base branch changed during this job. Request the fix again.");
+            throw new IntegrationException("The base branch changed during this job. Request the operation again.");
 
         var tree = await Call(HttpMethod.Post, $"{prefix}/git/trees", auth, new
         {
@@ -81,34 +101,56 @@ public sealed class GitHubClient(HttpClient http, Settings settings)
         }, ct);
         var commit = await Call(HttpMethod.Post, $"{prefix}/git/commits", auth, new
         {
-            message = $"fix: proposed fix for {ticket.Key}",
+            message,
             tree = tree.GetProperty("sha").GetString(),
             parents = new[] { repo.Commit }
         }, ct);
-        var branch = $"saadi/{ticket.Key.ToLowerInvariant()}-{jobId}";
-        await Call(HttpMethod.Post, $"{prefix}/git/refs", auth, new { @ref = $"refs/heads/{branch}", sha = commit.GetProperty("sha").GetString() }, ct);
+        var newHead = commit.GetProperty("sha").GetString()!;
+        await Call(HttpMethod.Post, $"{prefix}/git/refs", auth, new { @ref = $"refs/heads/{branch}", sha = newHead }, ct);
         try
         {
             var pr = await Call(HttpMethod.Post, $"{prefix}/pulls", auth, new
             {
-                title = $"[{ticket.Key}] {Data.Clip(ticket.Title.ReplaceLineEndings(" "), 130)}",
-                head = branch,
-                @base = repo.Branch,
-                draft = true,
-                body = $"Ticket: {ticket.Url}\n\nProposed change:\n\n{Quote(summary)}\n\nVerification: Check the pull request's CI and review the diff before merging. Saadi did not execute the project tests."
+                title, head = branch, @base = repo.Branch, draft = true, body
             }, ct);
-            return pr.GetProperty("html_url").GetString()!;
+            return new(repo.Name, pr.GetProperty("number").GetInt32(), newHead, pr.GetProperty("html_url").GetString()!);
         }
-        catch (IntegrationException)
+        catch (Exception ex) when (ex is IntegrationException or HttpRequestException or JsonException)
         {
             throw new IntegrationException($"The branch {branch} was created, but GitHub did not confirm the draft pull request. Check the repository before retrying.");
         }
     }
 
+    public async Task<WikiSnapshot> WikiDraftBase(WikiSettings wiki, AuthenticationHeaderValue auth, CancellationToken ct)
+    {
+        var metadata = await Call(HttpMethod.Get, $"repos/{wiki.Repository}", auth, null, ct);
+        if (!metadata.GetProperty("private").GetBoolean())
+            throw new IntegrationException("Configure a private documentation repository for wiki drafts.");
+        var version = await ReadVersion(wiki.Repository, metadata.GetProperty("default_branch").GetString()!, auth, ct);
+        Source? page = null;
+        var tree = await Call(HttpMethod.Get, $"repos/{wiki.Repository}/git/trees/{version.Tree}?recursive=1", auth, null, ct);
+        var entries = tree.GetProperty("tree").EnumerateArray();
+        var match = entries.FirstOrDefault(item => item.GetProperty("path").GetString() == wiki.Path);
+        if (match.ValueKind == JsonValueKind.Undefined && tree.GetProperty("truncated").GetBoolean())
+            throw new IntegrationException("Saadi could not verify whether the destination wiki page already exists.");
+        if (match.ValueKind != JsonValueKind.Undefined)
+        {
+            if (match.GetProperty("mode").GetString() != "100644")
+                throw new IntegrationException("The mapped wiki page is not a regular Markdown file.");
+            page = await File(wiki.Repository, version.Commit, wiki.Path, auth, ct)
+                ?? throw new IntegrationException("The mapped wiki page is not a readable Markdown file.");
+        }
+        return new(new(wiki.Repository, version.Branch, version.Commit, version.Tree, []), page);
+    }
+
     private async Task<(string Branch, string Commit, string Tree)> Version(string repo, AuthenticationHeaderValue auth, CancellationToken ct)
     {
         var metadata = await Call(HttpMethod.Get, $"repos/{repo}", auth, null, ct);
-        var branch = metadata.GetProperty("default_branch").GetString()!;
+        return await ReadVersion(repo, metadata.GetProperty("default_branch").GetString()!, auth, ct);
+    }
+
+    private async Task<(string Branch, string Commit, string Tree)> ReadVersion(string repo, string branch, AuthenticationHeaderValue auth, CancellationToken ct)
+    {
         var commit = await Call(HttpMethod.Get, $"repos/{repo}/commits/{Paths.Encode(branch)}", auth, null, ct);
         return (branch, commit.GetProperty("sha").GetString()!, commit.GetProperty("commit").GetProperty("tree").GetProperty("sha").GetString()!);
     }
@@ -135,5 +177,7 @@ public sealed class GitHubClient(HttpClient http, Settings settings)
     }
 
     private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-    private static string Quote(string value) => string.Join('\n', value.ReplaceLineEndings("\n").Split('\n').Select(line => $"> {line}"));
+    private static string Quote(string value) => string.Join('\n', value.ReplaceLineEndings("\n").Split('\n')
+        .Select(line => $"> {WebUtility.HtmlEncode(line).Replace("@", "&#64;", StringComparison.Ordinal)
+            .Replace("!", "&#33;", StringComparison.Ordinal).Replace("[", "&#91;", StringComparison.Ordinal)}"));
 }

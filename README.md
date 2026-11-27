@@ -1,6 +1,6 @@
 # Saadi
 
-Saadi is a .NET assistant for investigating bugs in Angular and .NET projects. Give it a Jira ticket and it gathers project documentation and source code, asks a model for an explanation, and returns a report with links. A separate fix request can produce a draft GitHub pull request for a developer to review.
+Saadi is a .NET assistant for investigating bugs in Angular and .NET projects. Give it a Jira ticket and it gathers project documentation and source code, asks a model for an explanation, and returns a report with links. Saadi also reviews pull request changes for functional bugs. A separate fix request can prepare a draft pull request and report its test results. The project wiki is shared across the mapped projects.
 
 ## Try it locally
 
@@ -28,30 +28,44 @@ Open the URL from the response’s `Location` header on the same server to see t
 4. Configure an OpenAI-compatible **chat completions endpoint** and model name. Use the full endpoint URL, including the chat completions path. Set `ApiKey` as required by the provider. `ApiKeyHeader` defaults to a bearer Authorization header. For a provider using an `api-key` header, set that header name instead. Other APIs can implement the `IAgentModel` interface.
 5. Under `Projects`, map the Jira project key to its GitHub repositories, important source or test paths, and wiki page. Put the wiki page in a private docs repository using [this template](docs/project-wiki-template.md). Keep environment-specific settings and credentials in the service configuration.
 6. Enable Slack or the HTTP API. For the API set a separate API key at least 24 characters long, and send `Authorization: Bearer <key>` on both job routes. The API key represents one trusted operator and can access all mapped projects.
-7. Leave fix publishing disabled during first setup. Once you have verified investigations, set `AllowFix` for the pilot project and grant write access to its code repositories. A fix request is the instruction to open a draft.
+7. Once investigations work, enable `AllowFix` for the project and grant write access to its code repositories. Set each repository's `RequiredChecks` to the exact names of the checks that build and test that project. Schedule those checks for draft PRs and Saadi branches. Grant **Checks read** to the GitHub App. `CheckApp` defaults to `github-actions`.
+8. Set `JobStorePath` to a writable path reserved for Saadi. The service saves recent requests, their results, and checks still pending in that file. Back it up with the service's other data.
 
 ### Slack
 
 Create an internal Slack app with a `/bug` slash command. Set its Request URL to `https://YOUR-HOST/slack/commands`. Add the bot scopes `commands`, `chat:write` and `im:write`, plus `channels:history` or `groups:history` for the channels it should read. Install the app, invite it to those channels, and configure workspace ID, bot token, signing secret, project channel IDs, and the Slack member IDs who can investigate or request fixes. A project fix requester can also investigate. Choose users who already have access to the mapped Jira and Slack content.
 
 - `/bug investigate APP-123` queues a report.
-- `/bug fix APP-123` queues a draft pull request.
-- `/bug status JOB_ID` shows the requester’s current result. Completed jobs are also delivered in a private Slack message.
+- `/bug fix APP-123` queues a draft pull request and tracks its configured checks.
+- `/bug fix-review REVIEW_ID:1` requests a fix for a numbered finding from a Saadi PR review.
+- `/bug wiki APP` drafts or refreshes the project’s wiki page.
+- `/bug status JOB_ID` shows the requester's current result. Saadi also sends private messages when it creates a fix draft and when verification finishes.
 
-Saadi reads recent top-level messages mentioning the exact ticket key in mapped channels. It limits the amount loaded per investigation.
+Saadi loads recent messages mentioning the exact ticket key and a bounded set of replies from those Slack threads. If the Slack app cannot read replies, Saadi reports that the context is incomplete. The members listed in `SlackFixUserIds` can request code fixes and, when enabled, wiki drafts.
+
+### Automatic PR reviews and wiki drafts
+
+Set the GitHub App webhook URL to `https://YOUR-HOST/github/webhook`, configure the same webhook secret in GitHub and Saadi, and subscribe the app to **Pull request** events. Use a secret of at least 24 characters. The app needs **Contents read** and **Pull requests write** for automated reviews. Enable `ReviewPullRequests` on each project that should receive them.
+
+Saadi reviews opened, reopened, updated, and newly ready pull requests. It checks the changed lines, makes a second pass to challenge candidates, and posts a comment only when a finding survives. Every comment links to the reviewed commit. For a PR from a branch in the mapped repository, a fix request opens a separate draft against that branch. For pull requests from forks, people can still read the review and apply changes on their fork.
+
+To maintain the wiki, map a distinct Markdown file for each project in a separate private documentation repository. Enable `AllowWikiDrafts` and grant the app **Contents write** and **Pull requests write** on that repository. `/bug wiki APP` or an API request with `{"action":"wiki","ticket":"APP"}` drafts the initial page or updates an existing one. Optionally enable `WikiOnMerge` to consider documentation updates after a code PR merges into the default branch. Wiki changes arrive as separate draft pull requests with links to the source.
+
+The trusted HTTP operator can use `GET /api/jobs` to see recent API and GitHub webhook jobs. For a review fix, submit `{"action":"fix-review","ticket":"REVIEW_ID:1"}` to `POST /api/jobs`.
 
 ### Azure
 
-The repository includes a Dockerfile for one Azure Container Apps replica. Build the container, set ingress to port 8080, and use `/health` as the health check. Keep one replica running because the first version stores jobs in memory. The job queue and recent results reset on restart.
+The repository includes a Dockerfile for one Azure Container Apps replica. Build the container, set ingress to port 8080, and use `/health` as the health check. Keep one replica and mount a persistent volume writable by the container's app user. For example, mount it at `/state` and set `Saadi__JobStorePath=/state/jobs.json`. Use a deployment that starts a single writer. Queued jobs and pending checks resume after a restart. If a job was publishing to GitHub during the restart, check its branch or review before retrying.
 
 To include Azure Monitor context, add `AzureLogs` to the mapped project with its Log Analytics `WorkspaceId` and Application Insights `AppRole` name. Enable the Container App system-assigned identity and grant it permission to query the mapped workspace. Saadi includes recent exception counts by type for the application role as background context. It labels them as unrelated to a specific ticket unless evidence connects them.
 
-## What the first version covers
+## Verification and scope
 
-- Investigations start from a Jira ticket. Code is selected from configured focus paths and a small set of filenames matching the ticket text. Source links point at the commit that Saadi read.
-- Fixes cover one repository and existing source or test files. Saadi verifies that each edit applies to a unique location before creating a branch. The draft PR shows the proposed code and your existing CI can verify it. Saadi does not run applications or model-generated commands.
-- Jira, Slack, wiki, and code snippets are sent to the configured model when relevant. Use a provider approved to handle that project’s material.
-- The initial interface is Slack and an HTTP API. The app is ready to package for Azure. A standalone Angular dashboard, automatic pull request reviews, and a persistent queue are follow-up work.
+- Ticket reports explain the likely cause, impact, and next step. Source links point at the commit Saadi read. A citation confirms the file and line are real. Use a test to confirm the behavior.
+- Fixes cover one repository and existing source or test files. Saadi verifies that each edit applies to a unique location before it opens a draft. Use project CI to build and run the application tests. Saadi runs no model-generated shell commands.
+- A fix receives a **passed** result only when all configured check names from the configured GitHub app pass on the draft commit. Missing checks are retried until the verification window ends. Skipped checks or a moved draft head do not count as success. A passed check confirms the configured CI result.
+- The PR reviewer reads a bounded part of each diff and evaluates ordinary application bugs. Jira, Slack, wiki, and source snippets can go to the configured model when relevant. Choose a provider approved to handle that project's material.
+- The UI is Slack, with an HTTP API for tools and automation. Keep production writes disabled until the project mappings, model, and draft test checks have been verified in a pilot.
 
 ## Verify
 
@@ -60,4 +74,4 @@ dotnet build src/Saadi --configuration Release
 python3 tests/smoke.py
 ```
 
-The smoke test runs the actual service against local substitutes for Jira, GitHub, Slack, and the model. It tests both the investigation and the draft pull request request.
+The smoke test runs the service against local substitutes for Jira, GitHub, Slack, and the model. It covers ticket investigation, Slack threads, review comments, fix drafts and check outcomes, job recovery across restart, and wiki drafts.

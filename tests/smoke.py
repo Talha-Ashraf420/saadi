@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DLL = ROOT / "src/Saadi/bin/Release/net10.0/Saadi.dll"
 API_KEY = "local-smoke-test-key-not-a-real-credential"
 SIGNING_SECRET = "local-smoke-signing-secret"
+WEBHOOK_SECRET = "local-smoke-github-webhook-secret"
 AUTH = {"Authorization": f"Bearer {API_KEY}"}
 COMMIT = "1" * 40
 TREE = "2" * 40
@@ -39,6 +40,9 @@ class Upstream(BaseHTTPRequestHandler):
     bad_patch = False
     move_base = False
     stale = False
+    check_state = "pending"
+    comments = []
+    review_head = COMMIT
 
     def log_message(self, *_):
         pass
@@ -79,12 +83,35 @@ class Upstream(BaseHTTPRequestHandler):
         if path.startswith("/repos/") and self.headers.get("Authorization") != "Bearer fake-github-token":
             return 401, {}
         if path in ("/repos/example/orders", "/repos/example/wiki"):
-            return 200, {"default_branch": "main"}
-        if path.endswith("/commits/main"):
+            return 200, {"default_branch": "main", "private": True}
+        if path.startswith(f"/repos/example/orders/commits/{PATCHED_COMMIT}/check-runs?"):
+            checks = [{"id": 500, "name": "Build and test", "head_sha": PATCHED_COMMIT, "status": "completed",
+                       "conclusion": "success", "app": {"slug": "unexpected-check-app"}}]
+            if self.check_state != "pending":
+                checks.append({"id": 600, "name": "Build and test", "head_sha": PATCHED_COMMIT, "status": "completed",
+                               "conclusion": self.check_state, "app": {"slug": "github-actions"},
+                               "html_url": "https://github.com/example/orders/actions/runs/110"})
+            return 200, {"check_runs": checks}
+        if self.command == "GET" and re.fullmatch(r"/repos/example/orders/pulls/(7|42|43)", path):
+            number = int(path.split("/")[-1])
+            return 200, {
+                "number": number, "title": "Render the orders list", "changed_files": 1,
+                "head": {"sha": PATCHED_COMMIT if number == 7 else self.review_head, "ref": "feature",
+                         "repo": {"full_name": "example/orders"}},
+                "base": {"ref": "main"}, "state": "closed" if number == 43 else "open", "merged": number == 43,
+                "html_url": f"https://github.com/example/orders/pull/{number}",
+            }
+        if re.fullmatch(r"/repos/example/orders/pulls/(42|43)/files\?per_page=50", path):
+            return 200, [{"filename": FILE, "patch": "@@ -1,3 +1,4 @@\n class Orders {\n+  bool HasRows => false;\n+  bool IsLoading => false;\n-  bool Loading => true;\n }"}]
+        if self.command == "POST" and path == "/repos/example/orders/issues/42/comments":
+            self.comments.append(body["body"])
+            return 201, {"id": 12}
+        if path.endswith(("/commits/main", "/commits/feature")):
             sha = PATCHED_COMMIT if self.stale and path.startswith("/repos/example/orders/") else COMMIT
             return 200, {"sha": sha, "commit": {"tree": {"sha": TREE}}}
         if path.endswith(f"/git/trees/{TREE}?recursive=1"):
-            return 200, {"truncated": False, "tree": [{"type": "blob", "mode": "100644", "path": FILE, "size": len(SOURCE)}]}
+            file = "orders.md" if path.startswith("/repos/example/wiki/") else FILE
+            return 200, {"truncated": False, "tree": [{"type": "blob", "mode": "100644", "path": file, "size": len(SOURCE)}]}
         if "/contents/" in path and path.endswith(f"?ref={COMMIT}"):
             value = SOURCE if FILE in path else "Expected behavior: show an empty list."
             return 200, {"type": "file", "encoding": "base64", "size": len(value), "content": base64.b64encode(value.encode()).decode()}
@@ -92,8 +119,13 @@ class Upstream(BaseHTTPRequestHandler):
             return 401, {}
         if path.startswith("/slack-api/conversations.history?"):
             return 200, {"ok": True, "messages": [
-                {"text": "APP-123 reproduces for new users."},
+                {"text": "APP-123 reproduces for new users.", "ts": "111.000222", "reply_count": 1},
                 {"text": "APP-1234 is a different issue."},
+            ]}
+        if path.startswith("/slack-api/conversations.replies?"):
+            return 200, {"ok": True, "messages": [
+                {"text": "APP-123 reproduces for new users."},
+                {"text": "It happens when the API returns no orders."},
             ]}
         if path == "/slack-api/conversations.open":
             return 200, {"ok": True, "channel": {"id": f"D{body['users']}"}}
@@ -105,7 +137,20 @@ class Upstream(BaseHTTPRequestHandler):
                 return 401, {}
             context = json.loads(body["messages"][1]["content"])
             self.model_calls.append(context)
-            if "Propose a minimal fix" in body["messages"][0]["content"]:
+            prompt = body["messages"][0]["content"]
+            if "Act as an independent reviewer" in prompt:
+                assert [(item["path"], item["line"]) for item in context["findings"]] == [(FILE, 2), (FILE, 3)]
+                reply = {"confirmed": [0]}
+            elif "Review the changed Angular" in prompt:
+                reply = {"findings": [
+                    {"path": FILE, "line": 2, "problem": "Existing orders are always hidden.", "impact": "Orders are not rendered.", "test": "Load an account with an order."},
+                    {"path": FILE, "line": 3, "problem": "Uncertain claim.", "impact": "Uncertain impact.", "test": "Try it."},
+                    {"path": FILE, "line": 900, "problem": "Outside the diff.", "impact": "Unknown.", "test": "Try it."},
+                ]}
+            elif "Draft one Markdown page" in prompt:
+                reply = {"changed": True, "summary": "Document the Orders empty state.",
+                         "markdown": "# Orders wiki\n\nThe Orders page renders an empty list when there are no orders."}
+            elif "Propose a minimal fix" in prompt:
                 if self.move_base:
                     type(self).stale = True
                 reply = {"repository": "example/orders", "summary": "Clear the loading flag.", "ready": True, "edits": [
@@ -119,10 +164,13 @@ class Upstream(BaseHTTPRequestHandler):
                              {"repository": "unknown/repo", "path": FILE, "line": 2},
                          ]}
             return 200, {"choices": [{"message": {"content": json.dumps(reply)}}]}
-        if path in ("/repos/example/orders/git/trees", "/repos/example/orders/git/commits",
-                    "/repos/example/orders/git/refs", "/repos/example/orders/pulls"):
+        if self.command == "POST" and re.fullmatch(r"/repos/example/(orders|wiki)/(git/(trees|commits|refs)|pulls)", path):
             self.changes.append((path, body))
-            return 201, {"html_url": "https://github.com/example/orders/pull/7"} if path.endswith("/pulls") else {"sha": PATCHED_COMMIT}
+            wiki = path.startswith("/repos/example/wiki/")
+            if path.endswith("/pulls"):
+                repo, number = ("wiki", 9) if wiki else ("orders", 7)
+                return 201, {"number": number, "html_url": f"https://github.com/example/{repo}/pull/{number}"}
+            return 201, {"sha": PATCHED_COMMIT}
         return 404, {}
 
 
@@ -136,14 +184,17 @@ def http(url, body=None, headers=None):
         return error.code, json.loads(data) if data and error.headers.get_content_type() == "application/json" else None
 
 
-def generate_env(upstream):
+def generate_env(upstream, store):
     return {
         "Saadi__ApiKey": API_KEY,
+        "Saadi__JobStorePath": str(store),
+        "Saadi__CheckPollSeconds": "1",
         "Saadi__Jira__BaseUrl": upstream,
         "Saadi__Jira__Email": "bot@example.com",
         "Saadi__Jira__Token": "fake-jira-token",
         "Saadi__GitHub__Token": "fake-github-token",
         "Saadi__GitHub__ApiBase": upstream,
+        "Saadi__GitHub__WebhookSecret": WEBHOOK_SECRET,
         "Saadi__Model__Name": "fake-model",
         "Saadi__Model__ApiKey": "fake-model-key",
         "Saadi__Model__Endpoint": f"{upstream}/v1/chat/completions",
@@ -154,6 +205,7 @@ def generate_env(upstream):
         "Saadi__Projects__APP__Name": "Orders",
         "Saadi__Projects__APP__Repositories__0__Name": "example/orders",
         "Saadi__Projects__APP__Repositories__0__FocusPaths__0": FILE,
+        "Saadi__Projects__APP__Repositories__0__RequiredChecks__0": "Build and test",
         "Saadi__Projects__APP__Wiki__Repository": "example/wiki",
         "Saadi__Projects__APP__Wiki__Path": "orders.md",
         "Saadi__Projects__APP__SlackChannels__0": "C12345",
@@ -161,6 +213,9 @@ def generate_env(upstream):
         "Saadi__Projects__APP__SlackUserIds__1": "U56789",
         "Saadi__Projects__APP__SlackFixUserIds__0": "U56789",
         "Saadi__Projects__APP__AllowFix": "true",
+        "Saadi__Projects__APP__ReviewPullRequests": "true",
+        "Saadi__Projects__APP__AllowWikiDrafts": "true",
+        "Saadi__Projects__APP__WikiOnMerge": "true",
     }
 
 
@@ -200,11 +255,11 @@ def submit(service_url, action, ticket="APP-123", auth=AUTH):
                 {"Content-Type": "application/json", **auth})
 
 
-def wait_for_job(service_url, job, auth=AUTH):
+def wait_for_job(service_url, job, auth=AUTH, statuses=("completed", "failed", "interrupted")):
     for _ in range(160):
         status, result = http(f"{service_url}/api/jobs/{job['id']}", headers=auth)
         assert status == 200
-        if result["status"] in ("completed", "failed"):
+        if result["status"] in statuses:
             return result
         time.sleep(0.05)
     raise AssertionError("Job did not finish")
@@ -238,7 +293,7 @@ def check_live(url):
     context = Upstream.model_calls[-1]
     assert context["ticket"]["description"] == "No results"
     assert context["ticket"]["comments"] == ["Started after the last change"]
-    assert context["slackNotes"] == ["APP-123 reproduces for new users."]
+    assert context["slackNotes"] == ["APP-123 reproduces for new users.", "It happens when the API returns no orders."]
     assert context["wiki"]["content"] == "Expected behavior: show an empty list."
     assert Upstream.changes == []
 
@@ -273,7 +328,8 @@ def check_live(url):
     Upstream.move_base = Upstream.stale = False
 
     _, job = submit(url, "fix")
-    result = wait_for_job(url, job)
+    result = wait_for_job(url, job, statuses=("checking", "failed"))
+    assert result["status"] == "checking", result
     assert result["fix"]["pullRequestUrl"] == "https://github.com/example/orders/pull/7", result
     tree, commit, ref, pull = [body for _, body in Upstream.changes]
     assert tree["base_tree"] == TREE
@@ -282,6 +338,58 @@ def check_live(url):
     assert ref["ref"] == f"refs/heads/saadi/app-123-{job['id']}"
     assert pull["draft"] is True and pull["base"] == "main"
     assert pull["head"] == f"saadi/app-123-{job['id']}"
+    return job
+
+
+def webhook(url, action="opened", head=COMMIT, number=42, merged=False, signed=True):
+    payload = json.dumps({
+        "action": action, "number": number,
+        "repository": {"full_name": "example/orders", "default_branch": "main"},
+        "pull_request": {"head": {"ref": "feature", "sha": head}, "base": {"ref": "main"}, "draft": False, "merged": merged},
+    }).encode()
+    signature = hmac.new(WEBHOOK_SECRET.encode(), payload, hashlib.sha256).hexdigest()
+    return http(f"{url}/github/webhook", payload, {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": "pull_request",
+        "X-Hub-Signature-256": f"sha256={signature}" if signed else "sha256=invalid",
+    })
+
+
+def check_automation(url):
+    assert webhook(url, signed=False)[0] == 401
+    status, job = webhook(url)
+    assert status == 202
+    assert webhook(url)[1]["id"] == job["id"]
+    review = wait_for_job(url, job)["review"]
+    assert review["published"] and len(review["findings"]) == 1, review
+    assert review["findings"][0]["url"] == f"https://github.com/example/orders/blob/{COMMIT}/{FILE}#L2"
+    assert len(Upstream.comments) == 1 and "Existing orders are always hidden" in Upstream.comments[0]
+    assert "Uncertain claim" not in Upstream.comments[0]
+    finding_ref = f"{job['id']}:1"
+    assert f"/bug fix-review {finding_ref}" in Upstream.comments[0]
+    assert "do not have access" in slack_command(url, f"fix-review {finding_ref}")[1]["text"]
+    assert submit(url, "fix-review", ticket=f"{job['id']}:5")[0] == 404
+    before_fix = len(Upstream.changes)
+    fix_status, follow_up = submit(url, "fix-review", ticket=finding_ref)
+    assert fix_status == 202
+    fix = wait_for_job(url, follow_up, statuses=("checking", "failed"))
+    assert fix["status"] == "checking", fix
+    assert Upstream.changes[before_fix + 3][1]["base"] == "feature"
+
+    stale_status, stale_job = webhook(url, "synchronize", head="9" * 40)
+    assert stale_status == 202
+    stale_review = wait_for_job(url, stale_job)["review"]
+    assert stale_review["published"] is False and len(Upstream.comments) == 1
+
+    before_wiki = len(Upstream.changes)
+    wiki_status, wiki_job = webhook(url, "closed", number=43, merged=True)
+    assert wiki_status == 202
+    wiki = wait_for_job(url, wiki_job)["wiki"]
+    assert wiki["pullRequestUrl"] == "https://github.com/example/wiki/pull/9", wiki
+    wiki_tree = Upstream.changes[before_wiki][1]["tree"][0]
+    assert wiki_tree["path"] == "orders.md" and "# Orders wiki" in wiki_tree["content"]
+    assert "https://github.com/example/orders/pull/43" in wiki_tree["content"]
+    assert "do not have access" in slack_command(url, "wiki APP")[1]["text"]
 
 
 def main():
@@ -290,8 +398,29 @@ def main():
         worker.start()
         try:
             Upstream.origin_port = server.server_port
-            with service(generate_env(f"http://127.0.0.1:{server.server_port}")) as live:
-                check_live(live)
+            with tempfile.TemporaryDirectory() as temp:
+                env = generate_env(f"http://127.0.0.1:{server.server_port}", Path(temp) / "jobs.json")
+                with service(env) as live:
+                    draft_job = check_live(live)
+                    check_automation(live)
+                    pending = wait_for_job(live, draft_job, statuses=("checking",))
+                    assert pending["fix"]["checkResult"]["state"] == "pending"
+                Upstream.check_state = "success"
+                with service(env) as restarted:
+                    verified = wait_for_job(restarted, draft_job)
+                    checks = verified["fix"]["checkResult"]
+                    assert checks["state"] == "passed" and checks["checks"][0]["state"] == "success", verified
+                    assert verified["fix"]["draft"]["head"] == PATCHED_COMMIT
+                    assert webhook(restarted)[0] == 202
+                    assert len(Upstream.comments) == 1
+                    Upstream.check_state = "skipped"
+                    _, skipped_job = submit(restarted, "fix")
+                    skipped = wait_for_job(restarted, skipped_job)["fix"]["checkResult"]
+                    assert skipped["state"] == "unverified" and skipped["checks"][0]["state"] == "skipped", skipped
+                    Upstream.check_state = "failure"
+                    _, failed_job = submit(restarted, "fix")
+                    failed = wait_for_job(restarted, failed_job)["fix"]["checkResult"]
+                    assert failed["state"] == "failed", failed
         finally:
             server.shutdown()
             worker.join()
@@ -302,7 +431,7 @@ def main():
         _, job = submit(demo, "fix", auth={})
         fix = wait_for_job(demo, job, auth={})["fix"]
         assert fix["pullRequestUrl"] is None and "Demo verified" in fix["verification"]
-    print("Passed live connector, Slack request, GitHub draft, rejected edit, stale base, and demo smoke checks.")
+    print("Passed live connectors, Slack threads, fix publishing and CI, restart recovery, PR reviews, wiki drafts, and demo smoke checks.")
 
 
 if __name__ == "__main__":

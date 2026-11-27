@@ -16,7 +16,8 @@
       "AppId": 0,
       "InstallationId": 0,
       "PrivateKey": "",
-      "Token": ""
+      "Token": "",
+      "WebhookSecret": ""
     },
     "Model": {
       "Endpoint": "",
@@ -30,22 +31,44 @@
         "Repositories": [
           {
             "Name": "example/orders-web",
-            "FocusPaths": ["src/app/orders/orders.component.ts", "src/app/orders/orders.component.spec.ts"]
+            "FocusPaths": [
+              "src/app/orders/orders.component.ts",
+              "src/app/orders/orders.component.spec.ts"
+            ],
+            "RequiredChecks": [],
+            "CheckApp": "github-actions"
           },
           {
             "Name": "example/orders-api",
-            "FocusPaths": ["Controllers/OrdersController.cs", "Tests/OrdersControllerTests.cs"]
+            "FocusPaths": [
+              "Controllers/OrdersController.cs",
+              "Tests/OrdersControllerTests.cs"
+            ],
+            "RequiredChecks": [],
+            "CheckApp": "github-actions"
           }
         ],
         "Wiki": {
           "Repository": "example/project-wiki",
           "Path": "projects/orders.md"
         },
-        "SlackChannels": ["C00000001"],
-        "SlackUserIds": ["U00000001"],
-        "SlackFixUserIds": ["U00000001"],
-        "AllowFix": false
+        "SlackChannels": [
+          "C00000001"
+        ],
+        "SlackUserIds": [
+          "U00000001"
+        ],
+        "SlackFixUserIds": [
+          "U00000001"
+        ],
+        "AllowFix": false,
+        "ReviewPullRequests": false,
+        "AllowWikiDrafts": false,
+        "WikiOnMerge": false
       }
-    }
+    },
+    "JobStorePath": "data/jobs.json",
+    "CheckPollSeconds": 20,
+    "CheckTimeoutMinutes": 30
   }
 }

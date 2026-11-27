@@ -6,6 +6,8 @@ using System.Text.RegularExpressions;
 
 namespace Saadi;
 
+public sealed record SlackContext(string[] Notes, bool ThreadsIncomplete);
+
 public sealed class SlackClient(HttpClient http, Settings settings)
 {
     public bool Verify(string timestamp, string signature, string body)
@@ -17,11 +19,12 @@ public sealed class SlackClient(HttpClient http, Settings settings)
         return Secure.Equals($"v0={Convert.ToHexStringLower(computed)}", signature);
     }
 
-    public async Task<string[]> Context(string[] channels, string ticketKey, CancellationToken ct)
+    public async Task<SlackContext> Context(string[] channels, string ticketKey, CancellationToken ct)
     {
-        if (settings.Slack.BotToken.Length == 0) return [];
+        if (settings.Slack.BotToken.Length == 0) return new([], false);
         var ticket = new Regex($@"(?<![A-Z0-9-]){Regex.Escape(ticketKey)}(?![A-Z0-9-])", RegexOptions.IgnoreCase);
         var notes = new List<string>();
+        var threads = new List<(string Channel, string Timestamp)>();
         foreach (var channel in channels.Distinct().Take(4))
         {
             var response = await Call(HttpMethod.Get,
@@ -31,10 +34,31 @@ public sealed class SlackClient(HttpClient http, Settings settings)
                 var text = message.TryGetProperty("text", out var value) ? value.GetString() ?? "" : "";
                 if (!ticket.IsMatch(text)) continue;
                 notes.Add(Data.Clip(text, 1200));
-                if (notes.Count == 6) return notes.ToArray();
+                if (threads.Count < 2 && message.TryGetProperty("reply_count", out var count) && count.TryGetInt32(out var replies)
+                    && replies > 0 && message.TryGetProperty("ts", out var date) && date.GetString() is { } timestamp)
+                    threads.Add((channel, timestamp));
+                if (notes.Count >= 4) break;
+            }
+            if (notes.Count >= 4) break;
+        }
+
+        var incomplete = false;
+        foreach (var thread in threads)
+        {
+            try
+            {
+                var reply = await Call(HttpMethod.Get,
+                    $"conversations.replies?channel={Uri.EscapeDataString(thread.Channel)}&ts={Uri.EscapeDataString(thread.Timestamp)}&limit=8", null, ct);
+                notes.AddRange(reply.GetProperty("messages").EnumerateArray().Skip(1).Take(3)
+                    .Where(message => message.TryGetProperty("text", out _))
+                    .Select(message => Data.Clip(message.GetProperty("text").GetString(), 1200)));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is IntegrationException or HttpRequestException or OperationCanceledException)
+            {
+                incomplete = true;
             }
         }
-        return notes.ToArray();
+        return new(notes.ToArray(), incomplete);
     }
 
     public async Task Deliver(string user, JobResult result, CancellationToken ct)
@@ -65,7 +89,12 @@ public sealed class SlackClient(HttpClient http, Settings settings)
         if (result.Investigation is { } report)
             return $"{top}\n\n{report.Summary}\n\nImpact: {report.Impact}\nNext step: {report.NextStep}\nReproduced: no\n\n{string.Join('\n', report.Evidence)}\n{string.Join('\n', report.Warnings)}";
         if (result.Fix is { } fix)
-            return $"{top}\n\n{fix.Summary}\n{fix.Verification}\n{fix.PullRequestUrl}";
+        {
+            var checks = fix.CheckResult?.Checks.Select(check => $"{check.Name}: {check.State} {check.Url}") ?? [];
+            return $"{top}\n\n{fix.Summary}\n{fix.Verification}\n{fix.PullRequestUrl}\n{string.Join('\n', checks)}";
+        }
+        if (result.Wiki is { } wiki)
+            return $"{top}\n\n{wiki.Summary}\n{wiki.PullRequestUrl}";
         return result.Error is null ? top : $"{top}\n\n{result.Error}";
     }
 }

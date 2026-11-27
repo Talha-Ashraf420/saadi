@@ -7,6 +7,9 @@ public interface IAgentModel
 {
     Task<Finding> Investigate(ProjectContext context, CancellationToken ct);
     Task<FixProposal> ProposeFix(ProjectContext context, CancellationToken ct);
+    Task<ReviewProposal> Review(PullSnapshot pull, CancellationToken ct);
+    Task<ReviewConfirmation> ConfirmReview(PullSnapshot pull, ReviewSuggestion[] findings, CancellationToken ct);
+    Task<WikiProposal> Wiki(WikiInput input, CancellationToken ct);
 }
 
 public sealed class ChatCompletionsModel(HttpClient http, Settings settings) : IAgentModel
@@ -35,17 +38,43 @@ public sealed class ChatCompletionsModel(HttpClient http, Settings settings) : I
         Format: {"repository":"org/repo","summary":"...","ready":true,"edits":[{"path":"...","before":"...","after":"..."}]}.
         """, ct);
 
-    private async Task<T> Ask<T>(ProjectContext context, string task, CancellationToken ct)
-    {
-        var config = settings.Model;
-        var bearer = config.ApiKeyHeader.Equals("Authorization", StringComparison.OrdinalIgnoreCase);
-        // Send evidence only. Model responses never select credentials, endpoints, or commands.
-        var evidence = JsonSerializer.Serialize(new
+    public Task<ReviewProposal> Review(PullSnapshot pull, CancellationToken ct) => Ask<ReviewProposal>(pull, """
+        Review the changed Angular or C# code for ordinary functional defects introduced by this pull request.
+        Report at most five concrete regressions. Cite an added line in the supplied patch with its absolute line
+        number, explain when the failure occurs and what user sees, and suggest a small test. Leave out style
+        issues, speculative findings, and security scanning. Never claim you ran tests.
+        Format: {"findings":[{"path":"...","line":10,"problem":"...","impact":"...","test":"..."}]}.
+        """, ct);
+
+    public Task<ReviewConfirmation> ConfirmReview(PullSnapshot pull, ReviewSuggestion[] findings, CancellationToken ct) =>
+        Ask<ReviewConfirmation>(new { pull, findings }, """
+        Act as an independent reviewer. Try to disprove each candidate against this patch. Keep only claims
+        the changed lines support with a specific functional failure; leave out guesses or missing context.
+        Return zero-based indexes of the verified candidates. Format: {"confirmed":[0,2]}.
+        """, ct);
+
+    public Task<WikiProposal> Wiki(WikiInput input, CancellationToken ct) => Ask<WikiProposal>(input, """
+        Draft one Markdown page for maintainers of this project. Preserve verified existing information.
+        Include overview, code locations, observed behavior, test and setup notes, and related sources.
+        State unknowns plainly. Never invent commands, owners, URLs, secrets, customer details, or test results.
+        For a merged change, only suggest edits when it materially changes the current documentation.
+        Format: {"changed":true,"summary":"...","markdown":"# Project ..."}.
+        """, ct);
+
+    private Task<T> Ask<T>(ProjectContext context, string task, CancellationToken ct) =>
+        Ask<T>(new
         {
             context.Ticket, context.ProjectName, context.SlackNotes, context.AzureNotes, context.Warnings,
             context.Wiki,
             repositories = context.Repositories.Select(r => new { r.Name, r.Commit, r.Files })
-        }, Data.Json);
+        }, task, ct);
+
+    private async Task<T> Ask<T>(object context, string task, CancellationToken ct)
+    {
+        var config = settings.Model;
+        var bearer = config.ApiKeyHeader.Equals("Authorization", StringComparison.OrdinalIgnoreCase);
+        // Send evidence only. Model responses never select credentials, endpoints, or commands.
+        var evidence = JsonSerializer.Serialize(context, Data.Json);
         var response = await HttpJson.Send(http, HttpMethod.Post, config.Endpoint,
             bearer && config.ApiKey.Length > 0 ? new AuthenticationHeaderValue("Bearer", config.ApiKey) : null,
             new
@@ -73,6 +102,12 @@ public sealed class ChatCompletionsModel(HttpClient http, Settings settings) : I
 
 public sealed class DemoModel : IAgentModel
 {
+    public Task<ReviewProposal> Review(PullSnapshot pull, CancellationToken ct) => Task.FromResult(new ReviewProposal([]));
+    public Task<ReviewConfirmation> ConfirmReview(PullSnapshot pull, ReviewSuggestion[] findings, CancellationToken ct) =>
+        Task.FromResult(new ReviewConfirmation([]));
+    public Task<WikiProposal> Wiki(WikiInput input, CancellationToken ct) => Task.FromResult(
+        new WikiProposal(true, "Document the demo Orders feature.", "# Demo Orders\n\nShows recent orders and an empty state."));
+
     public Task<Finding> Investigate(ProjectContext context, CancellationToken ct) => Task.FromResult(
         new Finding("The empty-result branch returns before clearing the loading indicator.",
             "A customer with no orders sees a spinner instead of the empty state.",

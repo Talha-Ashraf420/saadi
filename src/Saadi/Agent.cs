@@ -1,16 +1,23 @@
 namespace Saadi;
 
-public sealed class Agent(Settings settings, JiraClient jira, GitHubClient gitHub, SlackClient slack,
+public sealed partial class Agent(Settings settings, JiraClient jira, GitHubClient gitHub, SlackClient slack,
     AzureLogsClient azure, IAgentModel model)
 {
     public async Task<JobResult> Run(JobRequest request, CancellationToken ct)
     {
-        var context = settings.Demo ? DemoContext(request.Ticket) : await LoadContext(request.Ticket, ct);
         var result = new JobResult(request.Id, request.Ticket, request.Action, "completed");
+        if (request.Action == "review")
+            return result with { Review = await Review(request, ct) };
+        if (request.Action == "wiki")
+            return result with { Wiki = await UpdateWiki(request, ct) };
+        var context = request.ReviewFix is { } review
+            ? await LoadReviewFix(request.Ticket, review, ct)
+            : settings.Demo ? DemoContext(request.Ticket) : await LoadContext(request.Ticket, ct);
         if (request.Action == "investigate")
             return result with { Investigation = await Investigate(context, ct) };
 
-        return result with { Fix = await PrepareFix(context, request.Id, ct) };
+        var fix = await PrepareFix(context, request.Id, ct);
+        return result with { Fix = fix, Status = fix.CheckResult?.State == "pending" ? "checking" : "completed" };
     }
 
     private async Task<ProjectContext> LoadContext(string key, CancellationToken ct)
@@ -23,9 +30,19 @@ public sealed class Agent(Settings settings, JiraClient jira, GitHubClient gitHu
         if (repos.All(repo => repo.Files.Length == 0))
             throw new IntegrationException("No source files matched. Configure focus paths for this project.");
 
-        var wiki = project.Wiki is null ? null : await gitHub.Wiki(project.Wiki, auth, ct);
         var warnings = new List<string>();
-        var slackNotes = await Optional(() => slack.Context(project.SlackChannels, key, ct), "Slack context was unavailable.");
+        Source? wiki = null;
+        if (project.Wiki is not null)
+        {
+            try { wiki = await gitHub.Wiki(project.Wiki, auth, ct); }
+            catch (IntegrationException) { warnings.Add("The mapped wiki page could not be read."); }
+        }
+        var slackNotes = await Optional(async () =>
+        {
+            var discussion = await slack.Context(project.SlackChannels, key, ct);
+            if (discussion.ThreadsIncomplete) warnings.Add("Some Slack thread replies could not be read.");
+            return discussion.Notes;
+        }, "Slack context was unavailable.");
         string[] azureNotes = project.AzureLogs is null
             ? [] : await Optional(() => azure.RecentExceptions(project.AzureLogs, ct), "Azure exception counts were unavailable.");
         return new(ticket, project.Name, repos, wiki, slackNotes, azureNotes, warnings.ToArray());
@@ -72,8 +89,12 @@ public sealed class Agent(Settings settings, JiraClient jira, GitHubClient gitHu
         var changes = PatchEdits.Apply(repo, proposal.Edits ?? []);
         if (settings.Demo)
             return new(summary, null, $"Demo verified that the proposed text applies to {changes.Count} file(s).");
-        var url = await gitHub.OpenDraft(repo, context.Ticket, summary, changes, jobId, ct);
-        return new(summary, url, "Draft created. Check the repository's CI and review the diff before merging.");
+        var draft = await gitHub.OpenFixDraft(repo, context.Ticket, summary, changes, jobId, ct);
+        var repoConfig = settings.Project(context.Ticket.Key)!.Repositories.Single(config => config.Name == repo.Name);
+        var check = repoConfig.RequiredChecks.Length == 0
+            ? new Verification("unverified", "No required checks are configured for this repository. Verify the draft manually.", [])
+            : new Verification("pending", "Draft created. Waiting for the configured checks.", []);
+        return new(summary, draft.Url, check.Message, draft, check);
     }
 
     private static ProjectContext DemoContext(string key)

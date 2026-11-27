@@ -19,3 +19,10 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet build src/Saadi --configuration Release
       - run: python3 tests/smoke.py
+      - name: Build and start the Azure container image
+        run: |
+          docker build --tag saadi:ci .
+          docker run --detach --name saadi-ci --env Saadi__Demo=true --publish 127.0.0.1:18080:8080 saadi:ci
+          trap 'docker logs saadi-ci; docker rm --force saadi-ci' EXIT
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:18080/health
+          docker exec saadi-ci test -w /app/data

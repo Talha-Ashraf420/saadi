@@ -5,7 +5,7 @@ using Microsoft.AspNetCore.WebUtilities;
 using Saadi;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 64_000);
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 500_000);
 var settings = builder.Configuration.GetSection("Saadi").Get<Settings>() ?? new Settings();
 settings.Validate();
 
@@ -30,17 +30,24 @@ builder.Services.AddSingleton<JobQueue>();
 builder.Services.AddHostedService<JobWorker>();
 
 var app = builder.Build();
+app.MapPost("/github/webhook", GitHubWebhook.Handle);
 app.MapGet("/health", () => Results.Ok(new { status = "ok", mode = settings.Demo ? "demo" : "live" }));
 
 app.MapPost("/api/jobs", (Submission request, HttpContext http, JobQueue jobs) =>
 {
     if (!ApiAllowed(http)) return Results.Unauthorized();
     if (!TryNormalize(request.Action, request.Ticket, out var action, out var ticket))
-        return Results.BadRequest(new { error = "Use investigate or fix and a ticket such as APP-123." });
-    if (!CanRun(ticket, action, null)) return Results.StatusCode(403);
-    var job = jobs.Submit(ticket, action, "api", null);
+        return Results.BadRequest(new { error = "Use investigate APP-123, fix APP-123, fix-review REVIEW_ID:1, or wiki APP." });
+    var review = action == "fix-review" ? jobs.FindReview(ticket) : null;
+    if (action == "fix-review" && review is null) return Results.NotFound();
+    var project = review?.Project ?? ticket;
+    if (!settings.CanRun(project, action, null)) return Results.StatusCode(403);
+    var job = jobs.Submit(project, action, "api", null, reviewFix: review?.Target);
     return job is null ? Results.StatusCode(429) : Results.Accepted($"/api/jobs/{job.Id}", job);
 });
+
+app.MapGet("/api/jobs", (HttpContext http, JobQueue jobs) =>
+    ApiAllowed(http) ? Results.Ok(jobs.Recent("api", 30)) : Results.Unauthorized());
 
 app.MapGet("/api/jobs/{id}", (string id, HttpContext http, JobQueue jobs) =>
 {
@@ -65,18 +72,22 @@ app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, Jo
         return Results.StatusCode(403);
     var owner = $"slack:{settings.Slack.TeamId}:{user}";
     var arguments = form.GetValueOrDefault("text").ToString().Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-    if (arguments.Length != 2) return Reply("Use /bug investigate APP-123, /bug fix APP-123, or /bug status JOB_ID.");
+    if (arguments.Length != 2) return Reply("Use /bug investigate APP-123, /bug fix APP-123, /bug fix-review REVIEW_ID:1, /bug wiki APP, or /bug status JOB_ID.");
     if (arguments[0].Equals("status", StringComparison.OrdinalIgnoreCase))
     {
         var prior = jobs.Get(arguments[1], owner);
-        return Reply(prior is null ? "No matching job was found." : SlackClient.Header(prior));
+        return Reply(prior is null || !settings.CanRun(prior.Ticket, prior.Action, user)
+            ? "No matching job was found." : SlackClient.Header(prior));
     }
     if (!TryNormalize(arguments[0], arguments[1], out var action, out var ticket))
-        return Reply("Use investigate or fix and a ticket such as APP-123.");
-    if (!CanRun(ticket, action, user)) return Reply("You do not have access to that action for this project.");
+        return Reply("Use investigate APP-123, fix APP-123, fix-review REVIEW_ID:1, or wiki APP.");
+    var review = action == "fix-review" ? jobs.FindReview(ticket) : null;
+    var project = review?.Project ?? ticket;
+    if ((action == "fix-review" && review is null) || !settings.CanRun(project, action, user))
+        return Reply("You do not have access to that action for this project, or the finding was not found.");
     var trigger = form.GetValueOrDefault("trigger_id").ToString();
     if (trigger.Length is 0 or > 160) return Results.BadRequest();
-    var job = jobs.Submit(ticket, action, owner, new(user, trigger));
+    var job = jobs.Submit(project, action, owner, new(user, trigger), reviewFix: review?.Target);
     return job is null ? Reply("The queue is full. Try again shortly.")
         : Reply($"{ticket} {action} request accepted. I’ll send the result privately. To check progress, use /bug status {job.Id}.");
 });
@@ -91,21 +102,17 @@ bool ApiAllowed(HttpContext http)
         Secure.Equals($"Bearer {settings.ApiKey}", http.Request.Headers.Authorization.ToString());
 }
 
-bool CanRun(string ticket, string action, string? slackUser)
-{
-    if (settings.Demo) return true;
-    var project = settings.Project(ticket);
-    if (project is null) return false;
-    return action == "fix"
-        ? project.AllowFix && (slackUser is null || project.SlackFixUserIds.Contains(slackUser))
-        : slackUser is null || project.SlackUserIds.Contains(slackUser) || project.SlackFixUserIds.Contains(slackUser);
-}
-
 static bool TryNormalize(string? rawAction, string? rawTicket, out string action, out string ticket)
 {
     action = rawAction?.Trim().ToLowerInvariant() ?? "";
     ticket = rawTicket?.Trim().ToUpperInvariant() ?? "";
-    return action is "investigate" or "fix" && Regex.IsMatch(ticket, "^[A-Z][A-Z0-9]{1,14}-[1-9][0-9]{0,9}$");
+    if (action == "fix-review")
+    {
+        ticket = ticket.ToLowerInvariant();
+        return Regex.IsMatch(ticket, "^[a-f0-9]{32}:[1-5]$");
+    }
+    return action == "wiki" ? Regex.IsMatch(ticket, "^[A-Z][A-Z0-9]{1,14}$")
+        : action is "investigate" or "fix" && Regex.IsMatch(ticket, "^[A-Z][A-Z0-9]{1,14}-[1-9][0-9]{0,9}$");
 }
 
 static IResult Reply(string text) => Results.Json(new { response_type = "ephemeral", text, mrkdwn = false });

@@ -4,7 +4,11 @@ using System.Text.Json;
 
 namespace Saadi;
 
-public sealed class IntegrationException(string message) : Exception(message);
+public class IntegrationException(string message) : Exception(message);
+internal sealed class UpstreamException(string service, int status) : IntegrationException($"{service} returned HTTP {status}.")
+{
+    public int Status { get; } = status;
+}
 
 internal static class HttpJson
 {
@@ -21,7 +25,7 @@ internal static class HttpJson
         if (body is not null) request.Content = JsonContent.Create(body, options: Data.Json);
         using var response = await client.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
-            throw new IntegrationException($"{service} returned HTTP {(int)response.StatusCode}.");
+            throw new UpstreamException(service, (int)response.StatusCode);
         if (response.Content.Headers.ContentLength > 12_000_000)
             throw new IntegrationException($"{service} returned an oversized response.");
         return await response.Content.ReadFromJsonAsync<JsonElement>(Data.Json, ct);
