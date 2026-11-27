@@ -30,10 +30,12 @@ else builder.Services.AddSingleton<IAgentModel, ChatCompletionsModel>();
 builder.Services.AddSingleton<Agent>();
 builder.Services.AddSingleton<JobQueue>();
 builder.Services.AddSingleton<FeedbackStore>();
+builder.Services.AddSingleton<LocalTaskStore>();
 builder.Services.AddHostedService<JobWorker>();
 
 var app = builder.Build();
 app.MapPost("/github/webhook", GitHubWebhook.Handle);
+app.MapLocalWorkers();
 app.MapGet("/health", () => Results.Ok(new { status = "ok", mode = settings.Demo ? "demo" : "live" }));
 
 app.MapPost("/api/jobs", (Submission request, HttpContext http, JobQueue jobs) =>
@@ -60,24 +62,25 @@ app.MapGet("/api/jobs/{id}", (string id, HttpContext http, JobQueue jobs) =>
 });
 
 app.MapPut("/api/feedback/{reference}", (string reference, FeedbackSubmission request, HttpContext http,
-    JobQueue jobs, FeedbackStore feedback) =>
+    JobQueue jobs, FeedbackStore feedback, LocalTaskStore local) =>
 {
     if (!ApiAllowed(http)) return Results.Unauthorized();
     if (!FeedbackStore.TryNormalize(reference, request.Verdict, request.Reason, out var id, out var submission))
         return Results.BadRequest(new { error = "Provide a valid reference, a confirmed or false-alarm verdict, and a reason of 8–500 characters." });
-    var subject = FeedbackTarget(id, "api", null, jobs, feedback);
+    var subject = FeedbackTarget(id, "api", null, jobs, feedback, local);
     return subject is null ? Results.NotFound() : Results.Ok(feedback.Record(subject, "api", submission));
 });
 
-app.MapGet("/api/feedback/{reference}", (string reference, HttpContext http, JobQueue jobs, FeedbackStore feedback) =>
+app.MapGet("/api/feedback/{reference}", (string reference, HttpContext http, JobQueue jobs, FeedbackStore feedback, LocalTaskStore local) =>
 {
     if (!ApiAllowed(http)) return Results.Unauthorized();
     if (!FeedbackStore.TryReference(reference, out var id)) return Results.BadRequest();
-    return FeedbackTarget(id, "api", null, jobs, feedback) is null
+    return FeedbackTarget(id, "api", null, jobs, feedback, local) is null
         ? Results.NotFound() : Results.Ok(feedback.Status(id));
 });
 
-app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, JobQueue jobs, FeedbackStore feedback, CancellationToken ct) =>
+app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, JobQueue jobs, FeedbackStore feedback,
+    LocalTaskStore local, ILogger<LocalTaskStore> log, CancellationToken ct) =>
 {
     if (settings.Demo || !request.HasFormContentType ||
         !request.ContentType!.StartsWith("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
@@ -92,21 +95,44 @@ app.MapPost("/slack/commands", async (HttpRequest request, SlackClient slack, Jo
         !Regex.IsMatch(user, "^[UW][A-Z0-9]{2,}$") || form.GetValueOrDefault("command").ToString() != "/bug")
         return Results.StatusCode(403);
     var owner = $"slack:{settings.Slack.TeamId}:{user}";
-    var arguments = form.GetValueOrDefault("text").ToString()
+    var text = form.GetValueOrDefault("text").ToString();
+    var localArgs = text.Split(' ', 3, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    if (localArgs.Length > 0 && localArgs[0].ToLowerInvariant() is "task" or "local-fix")
+    {
+        var localAction = localArgs[0].ToLowerInvariant();
+        if (localArgs.Length != 3 || !LocalTaskRules.ValidPrompt(localArgs[2]))
+            return Reply("Use /bug task PROJECT describe the issue or /bug local-fix PROJECT describe the change.");
+        var localProject = localArgs[1].ToUpperInvariant();
+        if (!settings.LocalProjects.TryGetValue(localProject, out var mapping) ||
+            !mapping.SlackUserIds.Contains(user, StringComparer.Ordinal) ||
+            (localAction == "local-fix" && !mapping.AllowPatches))
+            return Reply("You do not have access to that action for this local project.");
+        var localTrigger = form.GetValueOrDefault("trigger_id").ToString();
+        if (localTrigger.Length is 0 or > 160) return Results.BadRequest();
+        var localJob = local.Submit(localProject, localAction, localArgs[2], user, localTrigger);
+        if (localJob is null) return Reply("The laptop queue is full. Try again after some tasks finish.");
+        log.LogInformation("Local task {JobId} for {Project} accepted ({State}).", localJob.Id, localProject, localJob.State);
+        return Reply($"{LocalTaskStore.Render(localJob)}\nCheck with /bug status {localJob.Id}.");
+    }
+    var arguments = text
         .Split(' ', 4, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
     if (arguments.Length > 0 && arguments[0].Equals("feedback", StringComparison.OrdinalIgnoreCase))
     {
         if (arguments.Length != 4 ||
             !FeedbackStore.TryNormalize(arguments[1], arguments[2], arguments[3], out var id, out var submission))
             return Reply(FeedbackHelp);
-        var subject = FeedbackTarget(id, owner, user, jobs, feedback);
+        var subject = FeedbackTarget(id, owner, user, jobs, feedback, local);
         if (subject is null) return Reply("No matching finding was found for this reviewer.");
         var status = feedback.Record(subject, owner, submission);
         return Reply($"Feedback saved for {id}. Current verdict: {status.Verdict} ({status.Reviewers} reviewer(s)).");
     }
-    if (arguments.Length != 2) return Reply("Use /bug investigate APP-123, /bug fix APP-123, /bug fix-review REVIEW_ID:1, /bug wiki APP, /bug status JOB_ID, or /bug feedback JOB_ID VERDICT REASON.");
+    if (arguments.Length != 2) return Reply("Use /bug task PROJECT describe the issue, /bug local-fix PROJECT describe the change, /bug investigate APP-123, /bug fix APP-123, /bug fix-review REVIEW_ID:1, /bug wiki APP, /bug status JOB_ID, or /bug feedback JOB_ID VERDICT REASON.");
     if (arguments[0].Equals("status", StringComparison.OrdinalIgnoreCase))
     {
+        var localJob = LocalTaskRules.ValidId(arguments[1]) ? local.Get(arguments[1], user) : null;
+        if (localJob is not null && settings.LocalProjects.TryGetValue(localJob.Project, out var assigned) &&
+            assigned.SlackUserIds.Contains(user, StringComparer.Ordinal))
+            return Reply(LocalTaskStore.Render(localJob));
         var prior = jobs.Get(arguments[1], owner);
         return Reply(prior is null || !settings.CanRun(prior.Ticket, prior.Action, user)
             ? "No matching job was found." : SlackClient.Header(prior));
@@ -134,11 +160,16 @@ bool ApiAllowed(HttpContext http)
         Secure.Equals($"Bearer {settings.ApiKey}", http.Request.Headers.Authorization.ToString());
 }
 
-FeedbackSubject? FeedbackTarget(string reference, string owner, string? slackUser, JobQueue jobs, FeedbackStore feedback)
+FeedbackSubject? FeedbackTarget(string reference, string owner, string? slackUser, JobQueue jobs,
+    FeedbackStore feedback, LocalTaskStore local)
 {
-    var subject = feedback.Subject(reference) ?? jobs.FindFeedbackSubject(reference);
-    return subject is not null && (subject.Owner == owner || subject.Owner == "github") &&
-        settings.CanGiveFeedback(subject.Project, slackUser) &&
+    var subject = feedback.Subject(reference) ?? jobs.FindFeedbackSubject(reference)
+        ?? (slackUser is not null ? local.FindFeedbackSubject(reference) : null);
+    if (subject is null || (subject.Owner != owner && subject.Owner != "github")) return null;
+    if (subject.Local)
+        return slackUser is not null && settings.LocalProjects.TryGetValue(subject.Project, out var project) &&
+            project.SlackUserIds.Contains(slackUser, StringComparer.Ordinal) ? subject : null;
+    return settings.CanGiveFeedback(subject.Project, slackUser) &&
         (subject.Repository is null || settings.ProjectForRepo(subject.Repository)?.Key == subject.Project) ? subject : null;
 }
 

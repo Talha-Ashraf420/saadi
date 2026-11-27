@@ -33,6 +33,10 @@ Use the same commands as the demo and include `Authorization: Bearer YOUR_API_KE
 
 A Slack bot token can read mapped Slack discussions from a local installation. Slack slash commands and automatic GitHub reviews need inbound webhooks. For a local pilot, forward those signed webhooks to the service through a trusted HTTPS tunnel. Job processing and notifications run while your computer and Saadi are running. Azure Monitor context uses an Azure managed identity and can be left unset for local use.
 
+## Connect code that lives on someone's laptop
+
+Use [the Slack and laptop setup guide](docs/laptop-worker.md) when the project files live outside GitHub. Saadi on Railway receives the Slack task and the laptop worker reads only its configured project folder. You can watch task status in Railway or from the CLI.
+
 ## Connect one real project
 
 1. Copy [the example settings](docs/settings.example.json) to `src/Saadi/appsettings.Local.json`. Use `ASPNETCORE_ENVIRONMENT=Local` when starting that configuration. In Azure, set configuration through environment variables and secret references. In environment variable names, a double underscore separates each level, for example `Saadi__Jira__Token`. Keep credentials out of the repository.
@@ -100,6 +104,7 @@ To include Azure Monitor context, add `AzureLogs` to the mapped project with its
 ```sh
 dotnet build src/Saadi --configuration Release
 python3 tests/smoke.py
+python3 tests/local_worker.py
 ```
 
 The smoke test runs the service against local substitutes for Jira, GitHub, Slack, and the model. It covers ticket investigation, Slack threads, review comments, fix drafts and check outcomes, job recovery across restart, wiki drafts, and feedback retrieval and isolation.

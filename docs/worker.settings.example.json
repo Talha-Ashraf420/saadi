@@ -1,0 +1,10 @@
+{
+  "serverUrl": "https://saadi-production-a492ef0e.up.railway.app",
+  "project": "ORDERS",
+  "projectRoot": "/path/to/the/project",
+  "focusPaths": [],
+  "modelEndpoint": "http://127.0.0.1:11434/v1/chat/completions",
+  "model": "your-code-model",
+  "allowPatches": false,
+  "patchDirectory": "~/saadi-patches"
+}

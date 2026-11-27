@@ -10,7 +10,8 @@ WORKDIR /app
 COPY --from=build /app .
 USER root
 RUN mkdir -p /app/data && chown "$APP_UID" /app/data
+COPY --chmod=755 docker-entrypoint.sh /app/docker-entrypoint.sh
 ENV ASPNETCORE_HTTP_PORTS=8080
 EXPOSE 8080
 USER $APP_UID
-ENTRYPOINT ["dotnet", "Saadi.dll"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

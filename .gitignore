@@ -11,3 +11,4 @@
 *.user
 **/appsettings.*.json
 data/
+saadi-worker.local.json

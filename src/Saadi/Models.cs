@@ -15,6 +15,7 @@ public sealed class Settings
     public GitHubSettings GitHub { get; init; } = new();
     public ModelSettings Model { get; init; } = new();
     public Dictionary<string, ProjectSettings> Projects { get; init; } = [];
+    public Dictionary<string, LocalProjectSettings> LocalProjects { get; init; } = [];
 
     public ProjectSettings? Project(string ticket) =>
         Projects.FirstOrDefault(x => x.Key.Equals(ticket.Split('-')[0], StringComparison.OrdinalIgnoreCase)).Value;
@@ -52,12 +53,29 @@ public sealed class Settings
             throw new InvalidOperationException("Configure an API key or a Slack app before starting live mode.");
         if (Slack.SigningSecret.Length != 0 && (Slack.TeamId.Length == 0 || Slack.BotToken.Length == 0))
             throw new InvalidOperationException("Slack requires a workspace ID and bot token.");
-        if (Projects.Count == 0) throw new InvalidOperationException("Configure at least one project.");
+        if (Projects.Count == 0 && LocalProjects.Count == 0)
+            throw new InvalidOperationException("Configure at least one project.");
+        if (!ValidEndpoint(Slack.ApiBase))
+            throw new InvalidOperationException("Configure a valid Slack API endpoint.");
+        if (LocalProjects.Count > 0)
+        {
+            if (Slack.SigningSecret.Length == 0)
+                throw new InvalidOperationException("Local projects require a Slack app.");
+            foreach (var (key, project) in LocalProjects)
+            {
+                if (!LocalTaskRules.ValidProject(key) || !LocalTaskRules.ValidSecret(project.WorkerToken) ||
+                    project.SlackUserIds.Length == 0 || project.SlackUserIds.Any(id => !LocalTaskRules.ValidSlackUser(id)))
+                    throw new InvalidOperationException("Each local project needs a project key, worker token and authorized Slack members.");
+            }
+            if (LocalProjects.Values.Select(project => project.WorkerToken).Distinct(StringComparer.Ordinal).Count() != LocalProjects.Count)
+                throw new InvalidOperationException("Use a different worker token for each local project.");
+        }
+        if (Projects.Count == 0) return;
         if (Jira.Token.Length == 0 || Model.Name.Length == 0 ||
             !ValidEndpoint(Jira.BaseUrl) || (Jira.BrowseBaseUrl.Length > 0 && !ValidEndpoint(Jira.BrowseBaseUrl)) ||
             !ValidEndpoint(Model.Endpoint))
             throw new InvalidOperationException("Configure the Jira credentials and model endpoint and name.");
-        if (!ValidEndpoint(GitHub.ApiBase) || !ValidEndpoint(Slack.ApiBase) ||
+        if (!ValidEndpoint(GitHub.ApiBase) ||
             !(GitHub.Token.Length > 0 || (GitHub.AppId > 0 && GitHub.InstallationId > 0 && GitHub.PrivateKey.Length > 0)))
             throw new InvalidOperationException("Configure GitHub app credentials or a pilot token.");
         var repoNames = Projects.Values.SelectMany(project => project.Repositories).Select(repo => repo.Name).ToArray();

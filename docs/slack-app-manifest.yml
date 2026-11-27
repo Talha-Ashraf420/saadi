@@ -1,0 +1,17 @@
+display_information:
+  name: Saadi
+  description: Ask Saadi to investigate code in a connected project folder.
+features:
+  bot_user:
+    display_name: Saadi
+  slash_commands:
+    - command: /bug
+      url: https://saadi-production-a492ef0e.up.railway.app/slack/commands
+      description: Send a project task to Saadi
+      usage_hint: "task ORDERS Describe the bug"
+oauth_config:
+  scopes:
+    bot:
+      - commands
+      - chat:write
+      - im:write

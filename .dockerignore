@@ -6,3 +6,4 @@
 **/*.pem
 **/*.pfx
 **/data
+**/saadi-worker.local.json

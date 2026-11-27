@@ -6,7 +6,7 @@ public sealed record FeedbackSubmission(string Verdict, string Reason);
 public sealed record FeedbackStatus(string Reference, string Verdict, int Reviewers);
 public sealed record FeedbackLesson(string Verdict, string Finding, string Reason, string? Path);
 internal sealed record FeedbackSubject(string Reference, string Project, string Owner, string Finding,
-    string? Ticket = null, string? Repository = null, string? Path = null, string? ContextTitle = null);
+    string? Ticket = null, string? Repository = null, string? Path = null, string? ContextTitle = null, bool Local = false);
 
 public sealed partial class FeedbackStore
 {
@@ -89,13 +89,16 @@ public sealed partial class FeedbackStore
         Recall(project, repository, null, string.Join(' ', candidates.Select(item => item.Problem)),
             candidates.Select(item => item.Path).ToHashSet(StringComparer.Ordinal));
 
-    private FeedbackLesson[] Recall(string project, string? repository, string? ticket, string query, HashSet<string> paths)
+    public FeedbackLesson[] ForLocal(string project, string prompt) =>
+        Recall(project, null, null, prompt, [], local: true);
+
+    private FeedbackLesson[] Recall(string project, string? repository, string? ticket, string query, HashSet<string> paths, bool local = false)
     {
         var terms = Terms(query);
         lock (gate)
         {
             return entries.Values
-                .Where(entry => entry.Subject.Project == project &&
+                .Where(entry => entry.Subject.Project == project && entry.Subject.Local == local &&
                     string.Equals(entry.Subject.Repository, repository, StringComparison.OrdinalIgnoreCase))
                 .Where(entry => Verdict(entry) != "conflicted")
                 .Select(entry =>

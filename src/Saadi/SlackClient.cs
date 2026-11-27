@@ -61,14 +61,16 @@ public sealed class SlackClient(HttpClient http, Settings settings)
         return new(notes.ToArray(), incomplete);
     }
 
-    public async Task Deliver(string user, JobResult result, CancellationToken ct)
+    public Task Deliver(string user, JobResult result, CancellationToken ct) => DeliverText(user, Header(result), ct);
+
+    public async Task DeliverText(string user, string message, CancellationToken ct)
     {
         var conversation = await Call(HttpMethod.Post, "conversations.open", new { users = user }, ct);
         var channel = conversation.GetProperty("channel").GetProperty("id").GetString();
         await Call(HttpMethod.Post, "chat.postMessage", new
         {
             channel,
-            text = Header(result),
+            text = message,
             mrkdwn = false,
             unfurl_links = false,
             unfurl_media = false

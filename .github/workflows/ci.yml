@@ -19,10 +19,14 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet build src/Saadi --configuration Release
       - run: python3 tests/smoke.py
+      - run: python3 tests/local_worker.py
       - name: Build and start the Azure container image
         run: |
           docker build --tag saadi:ci .
-          docker run --detach --name saadi-ci --env Saadi__Demo=true --publish 127.0.0.1:18080:8080 saadi:ci
-          trap 'docker logs saadi-ci; docker rm --force saadi-ci' EXIT
+          docker volume create saadi-ci-state
+          docker run --rm --user 0 --volume saadi-ci-state:/app/data --entrypoint chown saadi:ci root:root /app/data
+          docker run --detach --name saadi-ci --user 0 --env Saadi__Demo=true --env RAILWAY_VOLUME_MOUNT_PATH=/app/data --volume saadi-ci-state:/app/data --publish 127.0.0.1:18080:8080 saadi:ci
+          trap 'docker logs saadi-ci; docker rm --force saadi-ci; docker volume rm saadi-ci-state' EXIT
           curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 2 http://127.0.0.1:18080/health
-          docker exec saadi-ci test -w /app/data
+          docker exec --user app saadi-ci test -w /app/data
+          docker exec saadi-ci sh -c 'grep -E "^Uid:[[:space:]]+$APP_UID([[:space:]]|$)" /proc/1/status'
