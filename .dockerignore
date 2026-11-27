@@ -1,0 +1,7 @@
+.git
+**/bin
+**/obj
+.env*
+**/appsettings.*.json
+**/*.pem
+**/*.pfx

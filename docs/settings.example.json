@@ -1,0 +1,51 @@
+{
+  "Saadi": {
+    "ApiKey": "",
+    "Jira": {
+      "BaseUrl": "https://example.atlassian.net",
+      "BrowseBaseUrl": "",
+      "Email": "",
+      "Token": ""
+    },
+    "Slack": {
+      "TeamId": "",
+      "SigningSecret": "",
+      "BotToken": ""
+    },
+    "GitHub": {
+      "AppId": 0,
+      "InstallationId": 0,
+      "PrivateKey": "",
+      "Token": ""
+    },
+    "Model": {
+      "Endpoint": "",
+      "Name": "",
+      "ApiKey": "",
+      "ApiKeyHeader": "Authorization"
+    },
+    "Projects": {
+      "APP": {
+        "Name": "Orders",
+        "Repositories": [
+          {
+            "Name": "example/orders-web",
+            "FocusPaths": ["src/app/orders/orders.component.ts", "src/app/orders/orders.component.spec.ts"]
+          },
+          {
+            "Name": "example/orders-api",
+            "FocusPaths": ["Controllers/OrdersController.cs", "Tests/OrdersControllerTests.cs"]
+          }
+        ],
+        "Wiki": {
+          "Repository": "example/project-wiki",
+          "Path": "projects/orders.md"
+        },
+        "SlackChannels": ["C00000001"],
+        "SlackUserIds": ["U00000001"],
+        "SlackFixUserIds": ["U00000001"],
+        "AllowFix": false
+      }
+    }
+  }
+}

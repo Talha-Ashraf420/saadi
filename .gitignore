@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+**/__pycache__/
+.vs/
+.idea/
+.DS_Store
+.env
+.env.*
+*.pem
+*.pfx
+*.user
+**/appsettings.*.json
